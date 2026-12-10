@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+
+# Extracted from the user's KSP install: third-party game data, never committed.
+ksp-data/
+
+# Generated deliverables.
+out/
