@@ -16,9 +16,9 @@ import pytest
 from craftwright import craft as craftmod
 from craftwright import missions, parts
 from craftwright.designtools import Bench, DesignToolError
-from conftest import CHUTE, LANDER, PROGRAM
+from conftest import CHUTE, LANDER
 
-Install = Callable[..., Path]
+Install = Callable[[], Path]
 
 
 @pytest.fixture()
@@ -30,13 +30,16 @@ def with_(design: dict[str, Any], **changes: Any) -> dict[str, Any]:
     return {**copy.deepcopy(design), **changes}
 
 
+def problem(report: dict[str, Any], fragment: str) -> bool:
+    return any(fragment in p for p in report["problems"])
+
+
 # ---- The tool list ----------------------------------------------------------------------------
 
 
 def test_every_tool_is_a_well_formed_json_schema(bench: Bench) -> None:
     names = [t["name"] for t in bench.tools]
-    assert names == ["list_parts", "part_info", "mission_phases", "analyse", "build", "kos_reference",
-                     "write_script", "finish"]
+    assert names == ["list_parts", "part_info", "mission_phases", "analyse", "build", "finish"]
     for tool in bench.tools:
         schema = tool["parameters"]
         assert schema["type"] == "object" and schema["additionalProperties"] is False
@@ -56,6 +59,8 @@ def test_a_tool_must_be_called_by_its_schema(bench: Bench) -> None:
         bench.call("analyse", {})
     with pytest.raises(DesignToolError, match="unexpected property"):
         bench.call("mission_phases", {"mission": "lko"})  # the bench already knows the mission
+    with pytest.raises(DesignToolError, match="fewer than minItems 1"):
+        bench.call("analyse", {"design": with_(LANDER, stages=[])})
     with pytest.raises(DesignToolError, match="no part named"):
         bench.call("part_info", {"part": "warpDrive"})
 
@@ -83,9 +88,11 @@ def test_list_parts_engines_carry_the_numbers_a_design_needs(bench: Bench) -> No
     assert (engine["top_diameter_m"], engine["bottom_diameter_m"]) == (1.25, 1.25)
 
 
-def test_the_kos_computer_is_listed_with_its_disk_size(bench: Bench) -> None:
-    (kos,) = bench.call("list_parts", {"role": "kos"})["parts"]
-    assert kos["name"] == "kos" and kos["kos"] == {"disk_bytes": 500}
+def test_the_roles_are_the_ones_the_tools_can_fulfil(bench: Bench) -> None:
+    # A role the catalogue has no part for still lists, with nothing in it.
+    assert bench.call("list_parts", {"role": "probe"}) == {"role": "probe", "count": 0, "parts": []}
+    assert [p["name"] for p in bench.call("list_parts", {"role": "battery"})["parts"]] == ["battery"]
+    assert [p["name"] for p in bench.call("list_parts", {"role": "parachute"})["parts"]] == ["chute"]
 
 
 def test_part_info_gives_nodes_and_attach_rules(bench: Bench) -> None:
@@ -114,19 +121,18 @@ def test_mission_phases_lists_the_flight_in_order(bench: Bench) -> None:
 def test_a_good_design_analyses_clean(bench: Bench) -> None:
     report = bench.call("analyse", {"design": LANDER})
     assert report["ok"] is True and report["problems"] == [] and report["notes"] == []
-    assert report["kos"] == {"part": "kos", "disk_bytes": 500}
     upper, booster = report["stages"]
     assert (upper["stage"], upper["engine"], upper["phases"][0]["name"]) == (1, "engine1", "landing")
     assert upper["delta_v"] >= upper["required"] and upper["phases"][0]["twr"] >= 2.0
     assert upper["adapters"] == ["adapter"] and upper["decoupler_below"] == "decoupler2"  # widened to the booster
     assert booster["delta_v"] >= booster["required"] and booster["phases"][0]["twr"] >= 1.3
-    assert report["total_delta_v"] == upper["delta_v"] + booster["delta_v"]
+    assert report["total_delta_v"] == pytest.approx(upper["delta_v"] + booster["delta_v"], abs=1)  # each is rounded
     assert report["mission_delta_v"] == round(missions.preset("lko_propulsive").total_delta_v)
-    assert report["part_count"] == 19
+    assert report["part_count"] == 18
     assert booster["wet_mass_t"] > upper["wet_mass_t"]  # the upper stage is the booster's payload
     assert booster["payload_t"] == pytest.approx(upper["wet_mass_t"], abs=0.01)  # the decoupler stays below
     assert booster["dry_mass_t"] == pytest.approx(4 * 2.0 + 6.0 + bench.catalogue["decoupler2"].mass, abs=0.01)
-    assert report["wet_mass_t"] == pytest.approx(booster["wet_mass_t"], abs=0.01)  # the whole craft, wet
+    assert report["wet_mass_t"] == pytest.approx(booster["wet_mass_t"], abs=0.02)  # the whole craft, wet
 
 
 def test_analyse_writes_nothing(bench: Bench, tmp_path: Path) -> None:
@@ -138,33 +144,41 @@ def test_a_stage_short_of_delta_v_is_refused(bench: Bench) -> None:
     thin = with_(LANDER, stages=[LANDER["stages"][0], {**LANDER["stages"][1], "tanks": ["tank2"] * 3}])
     report = bench.call("analyse", {"design": thin})
     assert report["ok"] is False
-    assert any("stage2 delivers" in p and "need 3760" in p for p in report["problems"])
+    assert problem(report, "stage2 delivers") and problem(report, "need 3760")
 
 
 def test_a_stage_with_too_little_thrust_is_refused(bench: Bench) -> None:
     weak = with_(LANDER, stages=[{**LANDER["stages"][0], "engine": "puff"}, LANDER["stages"][1]])
     report = bench.call("analyse", {"design": weak})
     assert report["ok"] is False
-    assert any("stage1: landing starts with thrust-to-weight" in p for p in report["problems"])
+    assert problem(report, "stage1: landing starts with thrust-to-weight")
 
 
 def test_a_landing_stage_needs_an_engine_that_throttles_and_gimbals(bench: Bench) -> None:
     stiff = with_(LANDER, stages=[{**LANDER["stages"][0], "engine": "nogimbal"}, LANDER["stages"][1]])
     report = bench.call("analyse", {"design": stiff})
     assert report["ok"] is False
-    assert any("throttles and gimbals" in p for p in report["problems"])
+    assert problem(report, "throttles and gimbals")
+
+
+def test_a_stage_engine_must_be_a_liquid_engine(bench: Bench) -> None:
+    wrong = with_(LANDER, stages=[{**LANDER["stages"][0], "engine": "tank1"}, LANDER["stages"][1]])
+    report = bench.call("analyse", {"design": wrong})
+    assert report["ok"] is False
+    assert problem(report, "stage1: tank1 is not a liquid engine")
 
 
 def test_phases_must_cover_the_mission_once_and_in_order(bench: Bench) -> None:
     missing = with_(LANDER, stages=[{**LANDER["stages"][0], "phases": ["launch"]}, LANDER["stages"][1]])
-    assert any("no stage flies landing" in p for p in bench.call("analyse", {"design": missing})["problems"])
+    report = bench.call("analyse", {"design": missing})
+    assert problem(report, "no stage flies landing") and problem(report, "launch is flown more than once")
     twice = with_(LANDER, stages=[LANDER["stages"][0], {**LANDER["stages"][1], "phases": ["launch", "landing"]}])
-    assert any("landing is flown more than once" in p for p in bench.call("analyse", {"design": twice})["problems"])
+    assert problem(bench.call("analyse", {"design": twice}), "landing is flown more than once")
     swapped = with_(LANDER, stages=[{**LANDER["stages"][0], "phases": ["launch"]},
                                     {**LANDER["stages"][1], "phases": ["landing"]}])
-    assert any("mission order" in p for p in bench.call("analyse", {"design": swapped})["problems"])
+    assert problem(bench.call("analyse", {"design": swapped}), "must run in mission order")
     unknown = with_(LANDER, stages=[{**LANDER["stages"][0], "phases": ["landing", "barbecue"]}, LANDER["stages"][1]])
-    assert any("no phase named 'barbecue'" in p for p in bench.call("analyse", {"design": unknown})["problems"])
+    assert problem(bench.call("analyse", {"design": unknown}), "no phase named 'barbecue'")
 
 
 def test_a_stage_cannot_get_narrower_going_down(bench: Bench) -> None:
@@ -172,69 +186,34 @@ def test_a_stage_cannot_get_narrower_going_down(bench: Bench) -> None:
                                      {**LANDER["stages"][0], "phases": ["launch"]}])
     report = bench.call("analyse", {"design": inverted})
     assert report["ok"] is False
-    assert any("cannot get narrower going down" in p for p in report["problems"])
+    assert problem(report, "cannot get narrower going down")
 
 
 def test_only_fuel_tanks_go_in_a_stage(bench: Bench) -> None:
     odd = with_(LANDER, stages=[LANDER["stages"][0], {**LANDER["stages"][1], "tanks": ["tank2", "adapter", "tank2"]}])
-    assert any("adapter is not a fuel tank" in p for p in bench.call("analyse", {"design": odd})["problems"])
+    assert problem(bench.call("analyse", {"design": odd}), "adapter is not a fuel tank")
 
 
 def test_unknown_parts_and_a_wrong_command_part_are_named(bench: Bench) -> None:
-    report = bench.call("analyse", {"design": with_(LANDER, command="teapot")})
-    assert report == {"ok": False, "problems": ["no command part named 'teapot'"]}
-    report = bench.call("analyse", {"design": with_(LANDER, stages=[{**LANDER["stages"][0], "engine": "warp"},
-                                                                    {**LANDER["stages"][1], "tanks": ["tank2", "void"]}])})
-    assert any("stage1 engine: no part named 'warp'" in p for p in report["problems"])
-    assert any("stage2 tank: no part named 'void'" in p for p in report["problems"])
-    report = bench.call("analyse", {"design": with_(LANDER, inline=["kos", "shield", "kos"])})
-    assert any("carries 2 kOS computers" in p for p in report["problems"])
+    assert bench.call("analyse", {"design": with_(LANDER, command="teapot")}) == {
+        "ok": False, "problems": ["no command part named 'teapot'"]}
+    report = bench.call("analyse", {"design": with_(LANDER, stages=[
+        {**LANDER["stages"][0], "engine": "warp"}, {**LANDER["stages"][1], "tanks": ["tank2", "void"]}])})
+    assert problem(report, "stage1 engine: no part named 'warp'")
+    assert problem(report, "stage2 tank: no part named 'void'")
 
 
 def test_a_command_part_must_carry_the_crew(bench: Bench) -> None:
     three = Bench(bench.catalogue, missions.preset("lko_propulsive"), 3, bench.out)
     report = three.call("analyse", {"design": LANDER})
-    assert any("pod carries 1 kerbals, the mission needs 3" in p for p in report["problems"])
+    assert problem(report, "pod carries 1 kerbals, the mission needs 3")
 
 
 def test_a_stack_that_cannot_be_placed_is_reported_not_raised(bench: Bench) -> None:
     # A part that has no node where the stack needs one: the arithmetic adds up, the craft does not fit.
-    loose = with_(LANDER, inline=["kos", "shield", "panel"])
-    report = bench.call("analyse", {"design": loose})
-    assert report["ok"] is False and report["problems"]
-
-
-# ---- The kOS computer -------------------------------------------------------------------------
-
-
-def test_a_craft_without_a_kos_computer_is_refused(bench: Bench) -> None:
-    report = bench.call("analyse", {"design": with_(LANDER, inline=["shield"])})
-    assert report["ok"] is False and report["kos"] is None
-    assert any("carries no kOS computer" in p for p in report["problems"])
-
-
-def test_a_kos_computer_on_a_jettisoned_stage_is_refused(bench: Bench) -> None:
-    on_booster = with_(LANDER, inline=["shield"],
-                       surface=[*LANDER["surface"], {"part": "kos", "on": "stage2"}])
-    report = bench.call("analyse", {"design": on_booster})
-    assert report["ok"] is False and report["kos"] is None
-    assert any("is on the surface of stage2, which is jettisoned" in p for p in report["problems"])
-
-
-def test_a_kos_computer_on_the_top_stage_is_kept(bench: Bench) -> None:
-    on_lander = with_(LANDER, inline=["shield"], surface=[*LANDER["surface"], {"part": "kos", "on": "stage1"}])
-    assert bench.call("analyse", {"design": on_lander})["kos"] == {"part": "kos", "disk_bytes": 500}
-
-
-def test_without_kos_installed_every_design_is_refused(install: Install, tmp_path: Path) -> None:
-    bench = Bench(parts.load(install(kos=False)), missions.preset("lko_propulsive"), 1, tmp_path / "out")
-    assert bench.call("list_parts", {"role": "kos"}) == {"role": "kos", "count": 0, "parts": []}
-    report = bench.call("analyse", {"design": with_(LANDER, inline=["shield"])})
+    report = bench.call("analyse", {"design": with_(LANDER, inline=["shield", "panel"])})
     assert report["ok"] is False
-    assert report["problems"] == [
-        "kOS is not installed: the parts list has no kOS computer, so no craft could run a flight "
-        "script; install kOS in the game and rebuild the parts list"
-    ]
+    assert problem(report, "panel cannot sit under shield")
 
 
 # ---- Notes, not problems ----------------------------------------------------------------------
@@ -251,6 +230,22 @@ def test_what_the_mission_needs_is_a_note_when_it_is_missing(bench: Bench) -> No
     ]
 
 
+def test_gear_on_a_jettisoned_stage_is_a_note_not_a_problem(bench: Bench) -> None:
+    # Legs on the booster fall away with it, so the mission's need is not met; the design is still
+    # valid, and the LLM is told what is missing rather than being refused.
+    on_booster = with_(LANDER, surface=[{"part": "panel", "count": 2}, {"part": "antenna"},
+                                        {"part": "leg", "count": 4, "on": "stage2"}])
+    report = bench.call("analyse", {"design": on_booster})
+    assert report["ok"] is True and report["problems"] == []
+    assert report["notes"] == ["the mission needs legs and no part that stays with the craft provides it"]
+    # The legs weigh on the booster they ride on, not on the upper stage: the upper stage is
+    # lighter and the booster heavier than when the legs are on the upper stage.
+    with_legs = bench.call("analyse", {"design": LANDER})["stages"]
+    assert report["stages"][0]["wet_mass_t"] < with_legs[0]["wet_mass_t"]
+    assert report["stages"][1]["dry_mass_t"] > with_legs[1]["dry_mass_t"]
+    assert report["wet_mass_t"] == pytest.approx(with_legs[1]["wet_mass_t"], abs=0.02)  # the same craft, wet
+
+
 # ---- Build ------------------------------------------------------------------------------------
 
 
@@ -259,16 +254,13 @@ def test_build_writes_a_craft_that_re_reads_and_checks(bench: Bench, tmp_path: P
     assert report["ok"] is True, report["problems"]
     path = Path(report["craft_path"])
     assert path == tmp_path / "out" / "Test Rocket.craft" and path.is_file()
-    assert report["craft_name"] == "Test Rocket" and report["part_count"] == 19
+    assert report["craft_name"] == "Test Rocket" and report["part_count"] == 18
 
     back = craftmod.read(path.read_text(encoding="utf-8"))
-    assert back.name == "Test Rocket" and len(back.parts) == 19
+    assert back.name == "Test Rocket" and len(back.parts) == 18
     assert craftmod.check(back, bench.catalogue) == []
     assert sorted(p.name for p in back.parts) == sorted(report["parts"])
-
-    # The one kOS computer boots the script named after the craft.
-    assert [p.boot_file for p in back.parts if p.name == "kos"] == ["/boot/Test Rocket.ks"]
-    assert sum(1 for p in back.parts if p.boot_file) == 1
+    assert sorted(Path(tmp_path / "out").iterdir()) == [path]  # only the craft file
 
 
 def test_build_numbers_the_stages_in_flight_order(bench: Bench) -> None:
@@ -290,8 +282,8 @@ def test_build_puts_the_parachutes_in_the_last_stage(install: Install, tmp_path:
 
 
 def test_build_writes_nothing_when_the_design_has_problems(bench: Bench, tmp_path: Path) -> None:
-    report = bench.call("build", {"design": with_(LANDER, inline=["shield"])})
-    assert report["ok"] is False and report["kos"] is None
+    report = bench.call("build", {"design": with_(LANDER, stages=[LANDER["stages"][0], {**LANDER["stages"][1], "tanks": ["tank2"]}])})
+    assert report["ok"] is False and "craft_path" not in report
     assert not (tmp_path / "out").exists() and bench.built is None
 
 
@@ -310,7 +302,7 @@ def test_a_craft_name_is_trimmed(bench: Bench, tmp_path: Path) -> None:
 def test_a_craft_keeps_its_name_once_it_is_built(bench: Bench, tmp_path: Path) -> None:
     bench.call("build", {"design": LANDER, "name": "Test Rocket"})
     assert bench.call("build", {"design": LANDER})["craft_name"] == "Test Rocket"  # a blank name keeps the last one
-    assert bench.call("write_script", {"program": PROGRAM})["script_path"] == str(tmp_path / "out" / "Test Rocket.ks")
+    assert (tmp_path / "out" / "Test Rocket.craft").is_file()
 
 
 def test_a_fresh_bench_is_named_after_the_mission_and_crew(bench: Bench, tmp_path: Path) -> None:
@@ -319,62 +311,11 @@ def test_a_fresh_bench_is_named_after_the_mission_and_crew(bench: Bench, tmp_pat
     assert (tmp_path / "out" / "lko_propulsive_crew1.craft").is_file()
 
 
-# ---- The flight script ------------------------------------------------------------------------
-
-
-def test_kos_reference_is_the_checker_s_reference(bench: Bench) -> None:
-    from craftwright import kossyntax
-
-    assert bench.call("kos_reference", {}) == {"reference": kossyntax.REFERENCE}
-    assert "wait until ship:unpacked." in kossyntax.REFERENCE
-
-
-def test_write_script_needs_a_built_craft(bench: Bench, tmp_path: Path) -> None:
-    result = bench.call("write_script", {"program": PROGRAM})
-    assert result == {"ok": False, "errors": ["build the craft first"], "warnings": []}
-    assert not (tmp_path / "out").exists()
-
-
-def test_write_script_writes_a_clean_program_next_to_the_craft(bench: Bench, tmp_path: Path) -> None:
-    built = bench.call("build", {"design": LANDER, "name": "Test Rocket"})
-    result = bench.call("write_script", {"program": PROGRAM})
-    assert result["ok"] is True and result["errors"] == [] and result["warnings"] == []
-    assert result["script_path"] == str(tmp_path / "out" / "Test Rocket.ks")
-    assert result["bytes"] == len(PROGRAM)
-    assert (tmp_path / "out" / "Test Rocket.ks").read_text(encoding="utf-8") == PROGRAM
-    assert bench.script == PROGRAM and bench.script_warnings == []
-    assert Path(built["craft_path"]).with_suffix(".ks").is_file()
-
-
-def test_write_script_quotes_the_checker_s_errors_and_writes_nothing(bench: Bench, tmp_path: Path) -> None:
-    bench.call("build", {"design": LANDER, "name": "Test Rocket"})
-    result = bench.call("write_script", {"program": "wait until ship:unpacked\nprint ship:nonsense.\n"})
-    assert result["ok"] is False and result["errors"]
-    assert any("line 1" in e for e in result["errors"])
-    assert bench.script is None and not (tmp_path / "out" / "Test Rocket.ks").exists()
-
-
-def test_a_script_too_large_for_the_kos_disk_is_refused(bench: Bench, tmp_path: Path) -> None:
-    bench.call("build", {"design": LANDER, "name": "Test Rocket"})
-    big = PROGRAM + "// " + "x" * 600 + "\n"
-    result = bench.call("write_script", {"program": big})
-    assert result["ok"] is False
-    assert result["errors"] == [
-        f"the program is {len(big.encode())} bytes but the disk of kos holds 500; shorten the program or "
-        "build the craft with a processor that has a bigger disk"
-    ]
-    assert bench.script is None and not (tmp_path / "out" / "Test Rocket.ks").exists()
-
-
 # ---- Finish -----------------------------------------------------------------------------------
 
 
-def test_finish_needs_the_craft_and_the_script(bench: Bench) -> None:
-    assert bench.call("finish", {"summary": "x"}) == {
-        "ok": False, "problems": ["before finishing, build the craft and write the flight script"]}
+def test_finish_needs_the_craft(bench: Bench) -> None:
+    assert bench.call("finish", {"summary": "x"}) == {"ok": False, "problems": ["before finishing, build the craft"]}
     bench.call("build", {"design": LANDER})
-    assert bench.call("finish", {"summary": "x"}) == {
-        "ok": False, "problems": ["before finishing, write the flight script"]}
-    bench.call("write_script", {"program": PROGRAM})
     assert bench.call("finish", {"summary": "Two stages."}) == {"ok": True, "finished": True, "summary": "Two stages."}
     assert bench.done is True and bench.summary == "Two stages."

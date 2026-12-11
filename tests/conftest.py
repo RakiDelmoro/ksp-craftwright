@@ -1,7 +1,8 @@
-"""Shared fixtures: a tiny synthetic KSP install, and an LLM that replays a script.
+"""Shared test doubles: a tiny synthetic KSP install, an LLM that replays a script, a fake game.
 
 The synthetic install is written as real part configs and read with the real catalogue loader, so
-the tests exercise the same path as a copied game folder without needing one.
+the tests exercise the same path as a copied game folder without needing one. The fake game stands
+in for kRPC only: the tools, the loops and the file writing are the real ones.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import pytest
 
+from craftwright import flighttools
 from craftwright.llm import Client, LlmError, Provider, ToolCall, ToolTurn
 
 STUB = Provider("openai", "http://stub.invalid/v1", "scripted-model")
@@ -20,12 +22,13 @@ STUB = Provider("openai", "http://stub.invalid/v1", "scripted-model")
 class Scripted(Client):
     """An LLM that replays a list of tool calls, one per turn, then answers in plain text.
 
-    It stands in for the network only: the tools, the loop and the file writing are the real ones.
+    ``plan`` is consumed as the turns go by; append to it between runs to script a second run
+    (a flight after a design, say).
     """
 
     def __init__(self, plan: Iterable[tuple[str, dict[str, Any]]] = (), *, text: str = "I am done.") -> None:
         super().__init__(STUB)
-        self.plan = list(plan)
+        self.plan: list[tuple[str, dict[str, Any]]] = list(plan)
         self.text = text
         self.requests: list[list[dict[str, Any]]] = []  # the messages sent on each turn
         self.systems: list[str] = []
@@ -133,8 +136,7 @@ _PARTS: dict[str, str] = {
                     body=_module("ModuleParachute", fullyDeployedDrag=500, semiDeployedDrag=1,
                                  minAirPressureToOpen=0.04, deployAltitude=1000, semiDeploymentSpeed=6,
                                  chuteMaxTemp=2500)),
-    "kos": _stack("kos", mass=0.12, top=0.17, bottom=-0.17,
-                  body=_module("kOSProcessor", diskSpace=500) + _resource("ElectricCharge", 5)),
+    "battery": _stack("battery", mass=0.05, top=0.05, bottom=-0.05, body=_resource("ElectricCharge", 50)),
     "shield": _stack("shield", mass=0.1, top=0.02, bottom=-0.17, body=_resource("Ablator", 200)),
     "tank1": _stack("tank1", mass=0.5, top=1.0, bottom=-1.0,
                     body=_resource("LiquidFuel", 360) + _resource("Oxidizer", 440)),
@@ -161,16 +163,14 @@ _PARTS: dict[str, str] = {
 
 
 @pytest.fixture()
-def install(tmp_path: Path) -> Callable[..., Path]:
-    """Writes a synthetic ``ksp-data`` folder and returns its path; ``install(kos=False)`` leaves kOS out."""
+def install(tmp_path: Path) -> Callable[[], Path]:
+    """Writes a synthetic ``ksp-data`` folder and returns its path."""
 
-    def build(*, kos: bool = True) -> Path:
+    def build() -> Path:
         base = tmp_path / "ksp-data"
         parts_dir = base / "GameData" / "Squad" / "Parts"
         parts_dir.mkdir(parents=True, exist_ok=True)
         for name, text in _PARTS.items():
-            if name == "kos" and not kos:
-                continue
             (parts_dir / f"{name}.cfg").write_text(text, encoding="utf-8")
         (base / "GameData" / "Squad" / "Resources.cfg").write_text(RESOURCES, encoding="utf-8")
         return base
@@ -182,7 +182,7 @@ def install(tmp_path: Path) -> Callable[..., Path]:
 
 LKO = {  # the "lko" mission: one stage to orbit
     "command": "pod",
-    "inline": ["kos"],
+    "inline": ["battery"],
     "surface": [{"part": "panel", "count": 4}, {"part": "antenna"}],
     "stages": [{"engine": "engine1", "tanks": ["tank1"] * 3, "phases": ["launch"]}],
 }
@@ -190,14 +190,14 @@ LKO = {  # the "lko" mission: one stage to orbit
 CHUTE = {  # the "lko_chute" mission: orbit, re-enter behind a shield, land under a parachute
     "command": "pod",
     "top": ["chute"],
-    "inline": ["kos", "shield"],
+    "inline": ["shield"],
     "surface": [{"part": "panel", "count": 4}, {"part": "antenna"}],
     "stages": [{"engine": "engine1", "tanks": ["tank1"] * 3, "phases": ["launch", "landing", "parachute"]}],
 }
 
 LANDER = {  # the "lko_propulsive" mission: a booster and an upper stage that lands on its engine
     "command": "pod",
-    "inline": ["kos", "shield"],
+    "inline": ["shield"],
     "surface": [{"part": "panel", "count": 2}, {"part": "antenna"}, {"part": "leg", "count": 4, "on": "stage1"}],
     "stages": [
         {"engine": "engine1", "tanks": ["tank1"], "phases": ["landing"]},
@@ -205,25 +205,314 @@ LANDER = {  # the "lko_propulsive" mission: a booster and an upper stage that la
     ],
 }
 
-PROGRAM = """\
-wait until ship:unpacked.
-lock throttle to 1.
-stage.
-until ship:altitude > 1000 { print ship:altitude. }
-lock throttle to 0.
-unlock throttle.
-unlock steering.
-"""
-
 
 def plan_for(design: Mapping[str, Any], name: str = "Test Rocket") -> list[tuple[str, dict[str, Any]]]:
-    """A script that designs, builds and flies ``design`` without arguing with the tools."""
+    """A script that designs and builds ``design`` without arguing with the tools."""
     return [
         ("mission_phases", {}),
-        ("list_parts", {"role": "kos"}),
+        ("list_parts", {"role": "engine"}),
         ("analyse", {"design": dict(design)}),
         ("build", {"design": dict(design), "name": name}),
-        ("kos_reference", {}),
-        ("write_script", {"program": PROGRAM}),
         ("finish", {"summary": "One stage and a chute."}),
     ]
+
+
+# ---- A fake game (kRPC) -----------------------------------------------------------------------
+
+
+class Enum:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+_NO_VESSEL = object()  # tell the fakes apart from "no vessel at all"
+
+
+class FakeNode:
+    def __init__(self, ut: float, prograde: float, normal: float, radial: float, nodes: list["FakeNode"]) -> None:
+        self.ut, self.prograde, self.normal, self.radial = ut, prograde, normal, radial
+        self._nodes = nodes
+        self.removed = False
+
+    @property
+    def delta_v(self) -> float:
+        return (self.prograde**2 + self.normal**2 + self.radial**2) ** 0.5
+
+    @property
+    def remaining_delta_v(self) -> float:
+        return self.delta_v
+
+    @property
+    def time_to(self) -> float:
+        return self.ut - 1000.0
+
+    def remove(self) -> None:
+        self.removed = True
+        self._nodes.remove(self)  # kRPC no longer lists a node that was removed
+
+
+class Recorder:
+    """What the game was asked to change, and what it refuses."""
+
+    def __init__(self) -> None:
+        self.writes: list[tuple[str, Any]] = []
+        self.staged = 0
+        self.refuse: str | None = None  # a message the game answers with, to test refusals
+
+    def set(self, what: str, value: Any) -> None:
+        if self.refuse:
+            raise RuntimeError(self.refuse)
+        self.writes.append((what, value))
+
+
+class FakeControl:
+    """kRPC's Control: the attributes the tools write are recorded, the rest are plain."""
+
+    def __init__(self, rec: Recorder) -> None:
+        self._rec = rec
+        self._values: dict[str, tuple[str, Any]] = {
+            "throttle": ("throttle", 0.0), "sas": ("sas", False), "sas_mode": ("sas_mode", Enum("stability_assist")),
+            "legs": ("legs", False), "gear": ("gear", False), "parachutes": ("parachutes", False),
+            "rcs": ("rcs", False), "brakes": ("brakes", False),
+        }
+        self.current_stage = 3
+        self.nodes: list[FakeNode] = []
+
+    def __getattr__(self, name: str) -> Any:
+        values = self.__dict__["_values"]
+        if name not in values:
+            raise AttributeError(name)
+        return values[name][1]
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name not in self.__dict__.get("_values", {}):
+            object.__setattr__(self, name, value)
+            return
+        what, _ = self._values[name]
+        self._rec.set(what, value)
+        self._values[name] = (what, Enum(value) if what == "sas_mode" else value)
+
+    def activate_next_stage(self) -> list[Any]:
+        if self._rec.refuse:
+            raise RuntimeError(self._rec.refuse)
+        self._rec.staged += 1
+        self.current_stage -= 1
+        return []
+
+    def add_node(self, ut: float, prograde: float, normal: float, radial: float) -> FakeNode:
+        self._rec.set("node", (ut, prograde, normal, radial))
+        node = FakeNode(ut, prograde, normal, radial, self.nodes)
+        self.nodes.append(node)
+        return node
+
+
+class FakeAutoPilot:
+    """kRPC's AutoPilot: plain attributes whose writes are recorded."""
+
+    def __init__(self, rec: Recorder) -> None:
+        self._rec = rec
+        self._values = {"target_pitch": ("pitch", 0.0), "target_heading": ("heading", 0.0),
+                        "target_roll": ("roll", 0.0), "engaged": ("engaged", False)}
+
+    def __getattr__(self, name: str) -> Any:
+        values = self.__dict__["_values"]
+        if name not in values:
+            raise AttributeError(name)
+        return values[name][1]
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name not in self.__dict__.get("_values", {}):
+            object.__setattr__(self, name, value)
+            return
+        what, _ = self._values[name]
+        self._rec.set(what, value)
+        self._values[name] = (what, value)
+
+
+class FakeFlight:
+    mean_altitude = 12_345.6
+    vertical_speed = 55.5
+    horizontal_speed = 120.25
+    speed = 132.5
+    dynamic_pressure = 12.345
+    g_force = 1.75
+    atmosphere_density = 0.4
+    pitch = 45.0
+    heading = 90.0
+    roll = 0.0
+
+
+class FakeApproach:
+    distance = 12_000_000.0
+    time_to = 3_600.0
+    relative_speed = 800.0
+
+
+class FakeOrbit:
+    body = type("B", (), {"name": "Kerbin"})()
+    apoapsis_altitude = 80_000.0
+    periapsis_altitude = 75_000.0
+    eccentricity = 0.0123456
+    inclination = 1.234
+    time_to_apoapsis = 600.5
+    time_to_periapsis = 1_200.25
+    orbital_speed = 2_278.9
+
+    def __init__(self, approach: FakeApproach | None = None) -> None:
+        self.approach = approach if approach is not None else FakeApproach()
+        self.asked: list[Any] = []  # the target orbits closest approach was asked for
+
+    def next_closest_approach(self, target: Any) -> FakeApproach | None:
+        self.asked.append(target)
+        return self.approach
+
+
+class FakeResources:
+    names = ["LiquidFuel", "Oxidizer", "ElectricCharge"]
+
+    def amount(self, name: str) -> float:
+        return {"LiquidFuel": 180.0, "Oxidizer": 110.0, "ElectricCharge": 50.0}[name]
+
+    def max(self, name: str) -> float:
+        return {"LiquidFuel": 360.0, "Oxidizer": 440.0, "ElectricCharge": 0.0}[name]
+
+
+class FakeVessel:
+    met = 65.4321
+    mass = 12.3456
+    thrust = 240.0
+    max_thrust = 480.0
+    situation = Enum("pre_launch")
+
+    def __init__(self, rec: Recorder, name: str = "Test Craft") -> None:
+        self.name = name
+        self.control = FakeControl(rec)
+        self.auto_pilot = FakeAutoPilot(rec)
+        self.orbit = FakeOrbit()
+        self.resources = FakeResources()
+
+    def flight(self, frame: Any = None) -> FakeFlight:
+        return FakeFlight()
+
+
+class FakeBody:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.orbit = object()  # kRPC's next_closest_approach takes the target's orbit
+
+
+class FakeKrpc:
+    def __init__(self, rec: Recorder) -> None:
+        self._rec = rec
+        self._paused = False
+
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    @paused.setter
+    def paused(self, value: bool) -> None:
+        self._rec.set("paused", value)
+        self._paused = value
+
+
+class FakeSpaceCenter:
+    ut = 1_000.0
+    rails_warp_factor = 0
+    physics_warp_factor = 0
+
+    def __init__(self, rec: Recorder, vessel: Any) -> None:
+        self._rec = rec
+        self.active_vessel = vessel
+        self.target_body: FakeBody | None = None
+        self.target_vessel: Any = None
+        self.bodies = {"Kerbin": FakeBody("Kerbin"), "Mun": FakeBody("Mun")}
+        self.launched: list[tuple[str, bool]] = []
+
+    def launch_vessel_from_vab(self, name: str, recover: bool = True) -> None:
+        if self._rec.refuse:
+            raise RuntimeError(self._rec.refuse)
+        self.launched.append((name, recover))
+        self.active_vessel = FakeVessel(self._rec, name)
+
+
+class FakeConnection:
+    def __init__(self, rec: Recorder | None = None, vessel: Any = _NO_VESSEL) -> None:
+        self.rec = rec or Recorder()
+        self.space_center = FakeSpaceCenter(self.rec, FakeVessel(self.rec) if vessel is _NO_VESSEL else vessel)
+        self.krpc = FakeKrpc(self.rec)
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeCancel:
+    """What a fake ``Session.cancel`` is: a ``threading.Event`` whose wait moves the fake clock.
+
+    ``watch`` adds an event that someone else owns (the web app gives a session its own, so that
+    Stop ends a wait). A watched event that is set ends a wait as it begins.
+    """
+
+    def __init__(self, sleep: Callable[[float], None]) -> None:
+        self._sleep = sleep
+        self._set = False
+        self._watched: list[Any] = []
+        self.waits: list[float] = []
+        self.on_wait: Callable[[], None] | None = None  # called as a wait begins
+
+    def watch(self, stop: Any) -> None:
+        self._watched.append(stop)
+
+    def wait(self, seconds: float) -> bool:
+        self.waits.append(seconds)
+        if self.on_wait is not None:
+            self.on_wait()
+        if not self.is_set():
+            self._sleep(seconds)
+        return self.is_set()
+
+    def is_set(self) -> bool:
+        return self._set or any(stop.is_set() for stop in self._watched)
+
+    def set(self) -> None:
+        self._set = True
+
+
+class FakeSession(flighttools.Session):
+    """The real Session, whose ``cancel`` may be replaced without losing the fake game's clock.
+
+    The web app gives a session its own ``threading.Event`` so that Stop ends a wait. The fake
+    game measures a wait by what it is asked to sleep, so it has to keep using its own clock
+    while also honouring the event it was given.
+    """
+
+    def __init__(self, connect: Callable[[], Any], clock: FakeCancel) -> None:
+        self._clock = clock
+        super().__init__(connect, cancel=clock)
+
+    @property
+    def cancel(self) -> FakeCancel:
+        return self._clock
+
+    @cancel.setter
+    def cancel(self, value: Any) -> None:
+        if value is not None and value is not self._clock:
+            self._clock.watch(value)
+
+
+class FakeGame:
+    """A stand-in for kRPC: the connection, and a clock that only moves while a wait sleeps."""
+
+    def __init__(self, vessel: Any = _NO_VESSEL) -> None:
+        self.rec = Recorder()
+        self.conn = FakeConnection(self.rec, vessel)
+        self.slept: list[float] = []
+        self.frozen = False  # True: the game does not simulate, so its clock stands still
+        self.cancel = FakeCancel(self._sleep)
+        self.session = FakeSession(lambda: self.conn, self.cancel)
+
+    def _sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        if not self.frozen:
+            self.conn.space_center.ut += seconds  # the game ran

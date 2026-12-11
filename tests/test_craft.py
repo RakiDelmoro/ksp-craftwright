@@ -10,7 +10,7 @@ import pytest
 
 from craftwright import craft
 from craftwright.confignode import parse
-from craftwright.craft import Craft, CraftError, CraftPart, Placement, q_from_to, q_inv, q_mul, q_rot
+from craftwright.craft import CraftError, CraftPart, Placement, q_from_to, q_inv, q_mul, q_rot
 from craftwright.parts import AttachNode, Catalogue, Decoupler, EngineMode, Part
 
 KSP_DATA = Path(__file__).resolve().parents[1] / "ksp-data"
@@ -292,20 +292,6 @@ def test_writer_refuses_parts_outside_the_catalogue() -> None:
         craft.to_node(c, cat)
 
 
-def test_kos_processor_boot_file_is_written_and_read(tmp_path: Path) -> None:
-    cat = _catalogue()
-    c = craft.place("Rocket", [Placement("pod", parent=None, boot_file="boot/mission.ks")], cat)
-    back = craft.read(craft.write(c, tmp_path / "r.craft", cat).read_text())
-    assert back.parts[0].boot_file == "boot/mission.ks"
-
-
-def test_a_boot_file_of_none_means_no_boot_file(tmp_path: Path) -> None:
-    cat = _catalogue()
-    c = craft.place("Rocket", [Placement("pod", parent=None)], cat)
-    c.parts[0].boot_file = "None"
-    assert craft.read(craft.write(c, tmp_path / "r.craft", cat).read_text()).parts[0].boot_file is None
-
-
 # ---- Reader ----------------------------------------------------------------------------------
 
 
@@ -459,8 +445,6 @@ def test_check_needs_no_catalogue_for_the_structural_rules() -> None:
 
 @needs_install
 def test_reads_every_craft_file_of_the_install() -> None:
-    from craftwright import parts
-
     files = sorted((KSP_DATA / "Ships").rglob("*.craft"))
     assert len(files) == 43
     total = 0

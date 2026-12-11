@@ -76,8 +76,6 @@ def test_isp_curve_is_interpolated_and_clamped() -> None:
 
 
 def test_sea_level_thrust_follows_the_isp_curve() -> None:
-    from craftwright.confignode import Node
-
     mode = parts._engine(_engine_module([(0, 310), (1, 285)]), 0.0)
     assert mode is not None
     assert mode.thrust_vac == 100
@@ -131,8 +129,6 @@ def test_roles_come_from_modules_and_resources() -> None:
     assert battery.is_battery
     shield = _part(resources={"Ablator": (200.0, 200.0)})
     assert shield.is_heat_shield
-    kos = _part(modules=("kOSProcessor",))
-    assert kos.is_kos
 
 
 def test_fuel_sums_the_named_resources() -> None:

@@ -11,224 +11,23 @@ from typing import Any
 import pytest
 
 from craftwright import flighttools
-from craftwright.flighttools import FlightError, Session
-
-
-# ---- A fake game ------------------------------------------------------------------------------
-
-
-class Enum:
-    def __init__(self, name: str) -> None:
-        self.name = name
-
-
-_NO_VESSEL = object()  # tell FakeConnection apart from "no vessel at all"
-
-
-class FakeNode:
-    def __init__(self, ut: float, prograde: float, normal: float, radial: float) -> None:
-        self.ut, self.prograde, self.normal, self.radial = ut, prograde, normal, radial
-        self.removed = False
-
-    @property
-    def delta_v(self) -> float:
-        return (self.prograde**2 + self.normal**2 + self.radial**2) ** 0.5
-
-    @property
-    def remaining_delta_v(self) -> float:
-        return self.delta_v
-
-    @property
-    def time_to(self) -> float:
-        return self.ut - 1000.0
-
-    def remove(self) -> None:
-        self.removed = True
-
-
-class Recorder:
-    def __init__(self) -> None:
-        self.writes: list[tuple[str, Any]] = []
-        self.staged = 0
-        self.refuse: str | None = None  # a message the game answers with, to test refusals
-
-    def set(self, what: str, value: Any) -> None:
-        if self.refuse:
-            raise RuntimeError(self.refuse)
-        self.writes.append((what, value))
-
-
-class FakeControl:
-    """kRPC's Control: the attributes the tools write are recorded, the rest are plain."""
-
-    def __init__(self, rec: Recorder) -> None:
-        self._rec = rec
-        self._values: dict[str, tuple[str, Any]] = {
-            "throttle": ("throttle", 0.0), "sas": ("sas", False), "sas_mode": ("sas_mode", Enum("stability_assist")),
-            "legs": ("legs", False), "gear": ("gear", False), "parachutes": ("parachutes", False),
-            "rcs": ("rcs", False), "brakes": ("brakes", False),
-        }
-        self.current_stage = 3
-        self.nodes: list[FakeNode] = []
-
-    def __getattr__(self, name: str) -> Any:
-        values = self.__dict__["_values"]
-        if name not in values:
-            raise AttributeError(name)
-        return values[name][1]
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        if name not in self.__dict__.get("_values", {}):
-            object.__setattr__(self, name, value)
-            return
-        what, _ = self._values[name]
-        self._rec.set(what, value)
-        self._values[name] = (what, Enum(value) if what == "sas_mode" else value)
-
-    def activate_next_stage(self) -> list[Any]:
-        if self._rec.refuse:
-            raise RuntimeError(self._rec.refuse)
-        self._rec.staged += 1
-        self.current_stage -= 1
-        return []
-
-    def add_node(self, ut: float, prograde: float, normal: float, radial: float) -> FakeNode:
-        self._rec.set("node", (ut, prograde, normal, radial))
-        node = FakeNode(ut, prograde, normal, radial)
-        self.nodes.append(node)
-        return node
-
-
-class FakeAutoPilot:
-    """kRPC's AutoPilot: plain attributes whose writes are recorded."""
-
-    def __init__(self, rec: Recorder) -> None:
-        self._rec = rec
-        self._values = {"target_pitch": ("pitch", 0.0), "target_heading": ("heading", 0.0),
-                        "target_roll": ("roll", 0.0), "engaged": ("engaged", False)}
-
-    def __getattr__(self, name: str) -> Any:
-        values = self.__dict__["_values"]
-        if name not in values:
-            raise AttributeError(name)
-        return values[name][1]
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        if name not in self.__dict__.get("_values", {}):
-            object.__setattr__(self, name, value)
-            return
-        what, _ = self._values[name]
-        self._rec.set(what, value)
-        self._values[name] = (what, value)
-
-
-class FakeFlight:
-    mean_altitude = 12_345.6
-    vertical_speed = 55.5
-    horizontal_speed = 120.25
-    speed = 132.5
-    dynamic_pressure = 12.345
-    g_force = 1.75
-    atmosphere_density = 0.4
-    pitch = 45.0
-    heading = 90.0
-    roll = 0.0
-
-
-class FakeOrbit:
-    body = type("B", (), {"name": "Kerbin"})()
-    apoapsis_altitude = 80_000.0
-    periapsis_altitude = 75_000.0
-    eccentricity = 0.0123456
-    inclination = 1.234
-    time_to_apoapsis = 600.5
-    time_to_periapsis = 1_200.25
-    orbital_speed = 2_278.9
-
-
-class FakeResources:
-    names = ["LiquidFuel", "Oxidizer", "ElectricCharge"]
-
-    def amount(self, name: str) -> float:
-        return {"LiquidFuel": 180.0, "Oxidizer": 110.0, "ElectricCharge": 50.0}[name]
-
-    def max(self, name: str) -> float:
-        return {"LiquidFuel": 360.0, "Oxidizer": 440.0, "ElectricCharge": 0.0}[name]
-
-
-class FakeVessel:
-    name = "Test Craft"
-    met = 65.4321
-    mass = 12.3456
-    thrust = 240.0
-    max_thrust = 480.0
-    situation = Enum("pre_launch")
-
-    def __init__(self, rec: Recorder) -> None:
-        self.control = FakeControl(rec)
-        self.auto_pilot = FakeAutoPilot(rec)
-        self.orbit = FakeOrbit()
-        self.resources = FakeResources()
-
-    def flight(self, frame: Any = None) -> FakeFlight:
-        return FakeFlight()
-
-
-class FakeKrpc:
-    def __init__(self, rec: Recorder) -> None:
-        self._rec = rec
-        self._paused = False
-
-    @property
-    def paused(self) -> bool:
-        return self._paused
-
-    @paused.setter
-    def paused(self, value: bool) -> None:
-        self._rec.set("paused", value)
-        self._paused = value
-
-
-class FakeSpaceCenter:
-    ut = 1_000.0
-    rails_warp_factor = 0
-    physics_warp_factor = 0
-
-    def __init__(self, rec: Recorder, vessel: Any) -> None:
-        self._rec = rec
-        self.active_vessel = vessel
-        self.target_body = None
-        self.target_vessel = None
-        self.bodies = {"Kerbin": type("B", (), {"name": "Kerbin"})(), "Mun": type("B", (), {"name": "Mun"})()}
-
-
-class FakeConnection:
-    def __init__(self, rec: Recorder | None = None, vessel: Any = _NO_VESSEL) -> None:
-        self.rec = rec or Recorder()
-        self.space_center = FakeSpaceCenter(self.rec, FakeVessel(self.rec) if vessel is _NO_VESSEL else vessel)
-        self.krpc = FakeKrpc(self.rec)
-        self.closed = False
-
-    def close(self) -> None:
-        self.closed = True
+from craftwright.flighttools import FlightError, Session, VesselLost
+from conftest import FakeGame, FakeVessel, Recorder
 
 
 @pytest.fixture()
-def game() -> tuple[Session, FakeConnection, list[float]]:
-    conn = FakeConnection()
-    slept: list[float] = []
-    session = Session(lambda: conn, sleep=slept.append)
-    return session, conn, slept
+def game() -> FakeGame:
+    return FakeGame()
 
 
 # ---- The tool list ----------------------------------------------------------------------------
 
 
 def test_tool_definitions_are_well_formed() -> None:
-    names = [t["name"] for t in flighttools.Session().tools]
+    names = [t["name"] for t in Session().tools]
     assert names == ["status", "set_throttle", "stage", "set_sas", "set_autopilot", "set_parts", "add_maneuver_node",
                      "remove_maneuver_node", "wait", "set_time_warp", "set_target", "end_flight"]
-    for tool in flighttools.Session().tools:
+    for tool in Session().tools:
         schema = tool["parameters"]
         assert schema["type"] == "object" and schema["additionalProperties"] is False
         assert isinstance(tool["description"], str) and tool["description"]
@@ -236,12 +35,18 @@ def test_tool_definitions_are_well_formed() -> None:
         json.dumps(tool)  # the whole definition must be JSON
 
 
-def test_no_tool_can_damage_the_save() -> None:
-    forbidden = ("save", "load", "revert", "quickload", "recover", "active_vessel", "game_scene", "launch_vessel")
-    for tool in flighttools.Session().tools:
-        assert not any(word in tool["name"] for word in forbidden)
+def test_no_tool_can_damage_the_save_or_fly_another_craft(game: FakeGame) -> None:
+    forbidden = ("save", "load", "revert", "quickload", "recover", "active_vessel", "game_scene", "launch", "close",
+                 "secure", "expect", "set_paused")
+    for tool in game.session.tools:
+        assert not any(word in tool["name"] for word in forbidden), tool["name"]
+    # Launching and making the vessel safe are methods for the player and the flight loop, not tools.
+    for name in ("launch", "close", "secure", "expect", "set_paused"):
+        with pytest.raises(FlightError, match="unknown tool"):
+            game.session.call(name, {})
     source = open(flighttools.__file__, encoding="utf-8").read()
-    for word in ("launch_vessel", "set_active_vessel", "game_scene", "quickload", ".load(", "recover_vessel"):
+    for word in ("set_active_vessel", "game_scene", "quickload", "quicksave", "revert_to_launch", "recover_vessel",
+                 "krpc.save", "space_center.save"):
         assert word not in source, word
 
 
@@ -264,26 +69,51 @@ def test_module_works_without_krpc_installed() -> None:
 # ---- status -----------------------------------------------------------------------------------
 
 
-def test_status_reads_the_vessel_and_writes_nothing(game: tuple[Session, FakeConnection, list[float]]) -> None:
-    session, conn, _ = game
-    state = session.call("status", {})
-    assert conn.rec.writes == [] and conn.rec.staged == 0
+def test_status_reads_the_vessel_and_writes_nothing(game: FakeGame) -> None:
+    state = game.session.call("status", {})
+    assert game.rec.writes == [] and game.rec.staged == 0
     assert state["vessel"] == "Test Craft" and state["situation"] == "pre_launch" and state["body"] == "Kerbin"
     assert state["altitude"] == 12_345.6 and state["vertical_speed"] == 55.5 and state["orbital_speed"] == 2_278.9
     assert state["apoapsis"] == 80_000.0 and state["stage"] == 3 and state["sas_mode"] == "stability_assist"
     assert state["fuel"] == {"LiquidFuel": 0.5, "Oxidizer": 0.25}  # a resource with no capacity is left out
+    assert state["target"] is None and state["node"] is None and state["closest_approach"] is None
     for key, value in state.items():
         if key != "fuel":
-            assert isinstance(value, (str, bool, int, float)), key
+            assert isinstance(value, (str, bool, int, float)) or value is None, key
     json.dumps(state)
+
+
+def test_status_reports_the_target_node_and_closest_approach(game: FakeGame) -> None:
+    sc = game.conn.space_center
+    assert game.session.call("set_target", {"body": "mun"}) == {"target": "Mun"}
+    state = game.session.call("status", {})
+    assert state["target"] == "Mun"
+    # kRPC computes the approach against the target's orbit, not against the target itself.
+    assert sc.active_vessel.orbit.asked == [sc.bodies["Mun"].orbit]
+    assert state["closest_approach"] == {"distance": 12_000_000.0, "time_to": 3_600.0, "relative_speed": 800.0}
+
+    game.session.call("add_maneuver_node", {"ut": 1_500.0, "prograde": 300.0})
+    assert game.session.call("status", {})["node"] == {"eta": 500.0, "remaining_delta_v": 300.0}
+    assert game.session.call("remove_maneuver_node", {}) == {"removed": 1}
+    assert game.session.call("status", {})["node"] is None
+
+
+def test_a_closest_approach_that_never_happens_is_reported_as_none(game: FakeGame) -> None:
+    sc = game.conn.space_center
+    game.session.call("set_target", {"body": "Mun"})
+    orbit = sc.active_vessel.orbit
+    orbit.approach = None  # the orbits do not come within range
+    assert game.session.call("status", {})["closest_approach"] is None
+    orbit.approach = type("A", (), {"distance": float("nan"), "time_to": 0.0, "relative_speed": 0.0})()
+    assert game.session.call("status", {})["closest_approach"] is None
 
 
 def test_connect_happens_on_first_use_only() -> None:
     calls = []
 
-    def connect() -> FakeConnection:
+    def connect() -> Any:
         calls.append(1)
-        return FakeConnection()
+        return FakeGame().conn
 
     session = Session(connect)
     assert session.connected is False and calls == []
@@ -299,156 +129,335 @@ def test_a_game_that_is_not_running_is_reported() -> None:
     def connect() -> Any:
         raise ConnectionRefusedError("nothing on port 50000")
 
-    with pytest.raises(FlightError, match="kRPC"):
+    with pytest.raises(FlightError, match="could not connect to KSP over kRPC"):
         Session(connect).call("status", {})
 
 
 def test_no_active_vessel_is_reported() -> None:
-    conn = FakeConnection(vessel=None)
     with pytest.raises(FlightError, match="no active vessel"):
-        Session(lambda: conn).call("status", {})
+        FakeGame(vessel=None).session.call("status", {})
 
 
 # ---- controls ---------------------------------------------------------------------------------
 
 
-def test_set_throttle(game: tuple[Session, FakeConnection, list[float]]) -> None:
-    session, conn, _ = game
-    assert session.call("set_throttle", {"value": 0.75}) == {"throttle": 0.75}
-    assert ("throttle", 0.75) in conn.rec.writes
-    for bad in ({"value": 1.5}, {"value": -0.1}, {"value": "full"}, {"value": True}, {}):
+def test_set_throttle(game: FakeGame) -> None:
+    assert game.session.call("set_throttle", {"value": 0.75}) == {"throttle": 0.75}
+    assert ("throttle", 0.75) in game.rec.writes
+    for bad in ({"value": 1.5}, {"value": -0.1}, {"value": "full"}, {"value": True}, {"value": float("nan")},
+                {"value": float("inf")}, {}):
         with pytest.raises(FlightError):
-            session.call("set_throttle", bad)
+            game.session.call("set_throttle", bad)
 
 
-def test_stage(game: tuple[Session, FakeConnection, list[float]]) -> None:
-    session, conn, _ = game
-    assert session.call("stage", {}) == {"stage": 2}
-    assert conn.rec.staged == 1
+def test_stage(game: FakeGame) -> None:
+    assert game.session.call("stage", {}) == {"stage": 2}
+    assert game.rec.staged == 1
 
 
-def test_set_sas(game: tuple[Session, FakeConnection, list[float]]) -> None:
-    session, conn, _ = game
-    assert session.call("set_sas", {"enabled": True, "mode": "prograde"}) == {"sas": True, "sas_mode": "prograde"}
-    assert ("sas_mode", "prograde") in conn.rec.writes and ("sas", True) in conn.rec.writes
-    assert session.call("set_sas", {"enabled": False})["sas"] is False
+def test_set_sas(game: FakeGame) -> None:
+    assert game.session.call("set_sas", {"enabled": True, "mode": "prograde"}) == {"sas": True, "sas_mode": "prograde"}
+    assert ("sas_mode", "prograde") in game.rec.writes and ("sas", True) in game.rec.writes
+    assert game.session.call("set_sas", {"enabled": False})["sas"] is False
     with pytest.raises(FlightError, match="required"):
-        session.call("set_sas", {"enabled": True})
-    with pytest.raises(FlightError, match="unknown mode"):
-        session.call("set_sas", {"enabled": True, "mode": "sideways"})
+        game.session.call("set_sas", {"enabled": True})
+    with pytest.raises(FlightError, match="is not one of"):
+        game.session.call("set_sas", {"enabled": True, "mode": "sideways"})
     with pytest.raises(FlightError):
-        session.call("set_sas", {"enabled": "yes"})
+        game.session.call("set_sas", {"enabled": "yes"})
 
 
-def test_set_autopilot(game: tuple[Session, FakeConnection, list[float]]) -> None:
-    session, conn, _ = game
-    assert session.call("set_autopilot", {"pitch": 45, "heading": 90}) == {"autopilot": True, "pitch": 45.0, "heading": 90.0, "roll": 0.0}
-    assert ("pitch", 45.0) in conn.rec.writes and ("heading", 90.0) in conn.rec.writes and ("engaged", True) in conn.rec.writes
-    assert session.call("set_autopilot", {"pitch": 0, "heading": 0, "engage": False}) == {"autopilot": False}
+def test_the_sas_modes_are_the_ones_krpc_has() -> None:
+    # kRPC's SASMode: stability_assist, maneuver, prograde, retrograde, normal, anti_normal, radial,
+    # anti_radial, target, anti_target. "antinormal" and "radial_in" are kOS names and do not exist.
+    assert set(flighttools.SAS_MODES) == {
+        "stability_assist", "maneuver", "prograde", "retrograde", "normal", "anti_normal", "radial", "anti_radial",
+        "target", "anti_target"}
+    sas = next(t for t in Session().tools if t["name"] == "set_sas")
+    assert list(flighttools.SAS_MODES) == sas["parameters"]["properties"]["mode"]["enum"]
+
+
+def test_set_autopilot(game: FakeGame) -> None:
+    assert game.session.call("set_autopilot", {"pitch": 45, "heading": 90}) == {
+        "autopilot": True, "pitch": 45.0, "heading": 90.0, "roll": 0.0}
+    assert ("pitch", 45.0) in game.rec.writes and ("heading", 90.0) in game.rec.writes
+    assert ("engaged", True) in game.rec.writes
+    assert game.session.call("set_autopilot", {"pitch": 0, "heading": 0, "engage": False}) == {"autopilot": False}
     with pytest.raises(FlightError):
-        session.call("set_autopilot", {"pitch": 120, "heading": 0})
+        game.session.call("set_autopilot", {"pitch": 120, "heading": 0})
     with pytest.raises(FlightError):
-        session.call("set_autopilot", {"pitch": 0})
+        game.session.call("set_autopilot", {"pitch": 0})
 
 
-def test_set_parts(game: tuple[Session, FakeConnection, list[float]]) -> None:
-    session, conn, _ = game
-    assert session.call("set_parts", {"legs": True, "parachutes": False}) == {"legs": True, "parachutes": False}
-    assert ("legs", True) in conn.rec.writes and ("parachutes", False) in conn.rec.writes
-    assert session.call("set_parts", {"gear": True}) == {"gear": True}
+def test_set_parts(game: FakeGame) -> None:
+    assert game.session.call("set_parts", {"legs": True, "parachutes": False}) == {"legs": True, "parachutes": False}
+    assert ("legs", True) in game.rec.writes and ("parachutes", False) in game.rec.writes
+    assert game.session.call("set_parts", {"gear": True}) == {"gear": True}
     with pytest.raises(FlightError, match="at least one"):
-        session.call("set_parts", {})
+        game.session.call("set_parts", {})
     with pytest.raises(FlightError):
-        session.call("set_parts", {"legs": 1})
+        game.session.call("set_parts", {"legs": 1})
 
 
-def test_maneuver_nodes(game: tuple[Session, FakeConnection, list[float]]) -> None:
-    session, conn, _ = game
+def test_maneuver_nodes(game: FakeGame) -> None:
     with pytest.raises(FlightError, match="no maneuver node"):
-        session.call("remove_maneuver_node", {})
-    result = session.call("add_maneuver_node", {"ut": 1_500.0, "prograde": 300.0, "normal": 40.0})
+        game.session.call("remove_maneuver_node", {})
+    result = game.session.call("add_maneuver_node", {"ut": 1_500.0, "prograde": 300.0, "normal": 40.0})
     assert result["delta_v"] == pytest.approx(302.65, abs=0.01)
     assert result["time_to"] == 500.0
-    assert ("node", (1_500.0, 300.0, 40.0, 0.0)) in conn.rec.writes
-    assert session.call("remove_maneuver_node", {}) == {"removed": 1}
-    assert conn.space_center.active_vessel.control.nodes[0].removed is True
+    assert ("node", (1_500.0, 300.0, 40.0, 0.0)) in game.rec.writes
     with pytest.raises(FlightError):
-        session.call("add_maneuver_node", {"prograde": 10.0})
+        game.session.call("add_maneuver_node", {"prograde": 10.0})
 
 
-def test_wait_sleeps_then_reports(game: tuple[Session, FakeConnection, list[float]]) -> None:
-    session, _, slept = game
-    state = session.call("wait", {"seconds": 5})
-    assert slept == [5.0] and state["vessel"] == "Test Craft"
+def test_set_time_warp(game: FakeGame) -> None:
+    assert game.session.call("set_time_warp", {"rails": 3}) == {"rails": 3, "physics": 0}
+    assert game.conn.space_center.rails_warp_factor == 3
+    game.session.call("set_time_warp", {"rails": 0, "physics": 0})
+    assert game.conn.space_center.rails_warp_factor == 3  # a zero leaves the factor alone
+    assert game.session.call("set_time_warp", {"physics": 2}) == {"rails": 3, "physics": 2}
+    for bad in ({"rails": 8}, {"physics": 4}, {"rails": 2.5}):
+        with pytest.raises(FlightError):
+            game.session.call("set_time_warp", bad)
+
+
+def test_set_target(game: FakeGame) -> None:
+    sc = game.conn.space_center
+    assert game.session.call("set_target", {"body": "mun"}) == {"target": "Mun"}
+    assert sc.target_body.name == "Mun"
+    assert game.session.call("set_target", {}) == {"target": None}
+    assert sc.target_body is None and sc.target_vessel is None
+    with pytest.raises(FlightError, match="no body"):
+        game.session.call("set_target", {"body": "Pluto"})
+
+
+def test_end_flight_stops_everything_else(game: FakeGame) -> None:
+    assert game.session.call("end_flight", {"reason": "landed"}) == {"ended": True, "reason": "landed"}
+    assert game.session.ended == "landed"
+    for name, args in (("status", {}), ("stage", {}), ("set_throttle", {"value": 0}), ("wait", {"seconds": 1})):
+        with pytest.raises(FlightError, match="the flight has ended"):
+            game.session.call(name, args)
+    with pytest.raises(FlightError):
+        game.session.call("end_flight", {"reason": ""})
+
+
+def test_unknown_tools_and_arguments(game: FakeGame) -> None:
+    with pytest.raises(FlightError, match="unknown tool"):
+        game.session.call("save_game", {})
+    with pytest.raises(FlightError, match="unknown tool"):
+        game.session.call("_status", {})
+    with pytest.raises(FlightError, match=r"set_throttle: \$.fast: unexpected property"):
+        game.session.call("set_throttle", {"value": 1, "fast": True})
+    with pytest.raises(FlightError, match=r"set_throttle: \$.value: missing required property"):
+        game.session.call("set_throttle", {})
+    with pytest.raises(FlightError, match="below the minimum"):
+        game.session.call("set_throttle", {"value": -0.1})
+
+
+def test_a_game_refusal_becomes_a_flight_error(game: FakeGame) -> None:
+    game.rec.refuse = "stage is locked"
+    with pytest.raises(FlightError, match="stage is locked"):
+        game.session.call("stage", {})
+    with pytest.raises(FlightError, match="stage is locked"):
+        game.session.call("set_throttle", {"value": 1})
+
+
+def test_a_server_that_stopped_answering_says_why(game: FakeGame) -> None:
+    game.rec.refuse = "A message from the server stalled for more than 30 seconds"
+    with pytest.raises(FlightError, match="Pause the server when the game pauses"):
+        game.session.call("set_throttle", {"value": 1})
+
+
+# ---- Pause, wait and the game clock -----------------------------------------------------------
+
+
+def test_pause_is_a_method_not_a_tool(game: FakeGame) -> None:
+    assert "set_paused" not in [t["name"] for t in game.session.tools]
+    assert game.session.paused is False
+    game.session.set_paused(True)
+    assert ("paused", True) in game.rec.writes and game.session.paused is True
+    game.session.set_paused(False)
+    assert game.session.paused is False
+    game.rec.refuse = "cannot pause while under acceleration"
+    with pytest.raises(FlightError, match="cannot pause"):
+        game.session.set_paused(True)
+
+
+def test_wait_lets_the_game_run_then_reports(game: FakeGame) -> None:
+    state = game.session.call("wait", {"seconds": 5})
+    assert game.slept == [5.0] and state["vessel"] == "Test Craft" and state["ut"] == 1_005.0
+    assert "warning" not in state
     for bad in ({"seconds": 0}, {"seconds": 500}, {"seconds": "soon"}):
         with pytest.raises(FlightError):
-            session.call("wait", bad)
+            game.session.call("wait", bad)
 
 
-def test_set_time_warp(game: tuple[Session, FakeConnection, list[float]]) -> None:
-    session, conn, _ = game
-    assert session.call("set_time_warp", {"rails": 3}) == {"rails": 3, "physics": 0}
-    assert ("rails", 3) not in conn.rec.writes  # the fake's plain attribute, not a recorder write
-    assert conn.space_center.rails_warp_factor == 3
-    session.call("set_time_warp", {"rails": 0, "physics": 0})
-    assert conn.space_center.rails_warp_factor == 3  # a zero leaves the factor alone
-    with pytest.raises(FlightError):
-        session.call("set_time_warp", {"rails": 9})
+def test_a_wait_while_paused_runs_the_game_and_pauses_it_again(game: FakeGame) -> None:
+    game.session.set_paused(True)
+    game.rec.writes.clear()
+    game.session.call("wait", {"seconds": 2})
+    assert game.rec.writes == [("paused", False), ("paused", True)]
+    assert game.session.paused is True
 
 
-def test_set_target(game: tuple[Session, FakeConnection, list[float]]) -> None:
-    session, conn, _ = game
-    assert session.call("set_target", {"body": "mun"}) == {"target": "Mun"}
-    assert conn.space_center.target_body.name == "Mun"
-    assert session.call("set_target", {}) == {"target": None}
-    assert conn.space_center.target_body is None
-    with pytest.raises(FlightError, match="no body"):
-        session.call("set_target", {"body": "Pluto"})
+def test_staging_while_paused_runs_the_game_for_a_moment(game: FakeGame) -> None:
+    # kRPC returns from staging only once the game has processed the separation, which a paused
+    # game never does; without this the engine would sit at the throttle that was set.
+    game.session.set_paused(True)
+    game.rec.writes.clear()
+    assert game.session.call("stage", {}) == {"stage": 2}
+    assert game.rec.writes == [("paused", False), ("paused", True)]
 
 
-def test_end_flight_stops_everything_else(game: tuple[Session, FakeConnection, list[float]]) -> None:
-    session, _, _ = game
-    assert session.call("end_flight", {"reason": "landed"}) == {"ended": True, "reason": "landed"}
-    for name, args in (("status", {}), ("stage", {}), ("set_throttle", {"value": 0})):
-        with pytest.raises(FlightError, match="the flight has ended"):
-            session.call(name, args)
-    with pytest.raises(FlightError):
-        session.call("end_flight", {"reason": ""})
+def test_a_wait_in_which_nothing_moved_says_so(game: FakeGame) -> None:
+    game.frozen = True  # the game is not simulating
+    state = game.session.call("wait", {"seconds": 3})
+    assert state["ut"] == 1_000.0
+    assert "Simulate in Background" in state["warning"]
 
 
-def test_unknown_tools_and_arguments(game: tuple[Session, FakeConnection, list[float]]) -> None:
-    session, _, _ = game
-    with pytest.raises(FlightError, match="unknown tool"):
-        session.call("save_game", {})
-    with pytest.raises(FlightError, match="unknown tool"):
-        session.call("_status", {})
-    with pytest.raises(FlightError, match="no argument named"):
-        session.call("set_throttle", {"value": 1, "fast": True})
-    with pytest.raises(FlightError, match="missing required"):
-        session.call("set_throttle", {})
+def test_a_cancelled_wait_returns_at_once(game: FakeGame) -> None:
+    game.cancel.set()
+    state = game.session.call("wait", {"seconds": 60})
+    assert game.slept == [] and "warning" not in state  # a wait that Stop cut short proves nothing
 
 
-def test_a_game_refusal_becomes_a_flight_error(game: tuple[Session, FakeConnection, list[float]]) -> None:
-    session, conn, _ = game
-    conn.rec.refuse = "stage is locked"
-    with pytest.raises(FlightError, match="stage is locked"):
-        session.call("stage", {})
-    with pytest.raises(FlightError, match="stage is locked"):
-        session.call("set_throttle", {"value": 1})
+# ---- Which vessel is flown --------------------------------------------------------------------
 
 
-# ---- pause (not a tool) -----------------------------------------------------------------------
+def test_a_flight_is_fixed_to_one_vessel(game: FakeGame) -> None:
+    assert game.session.expect("Test Craft") == "Test Craft"
+    assert game.session.vessel_name == "Test Craft"
+    with pytest.raises(VesselLost, match="the active vessel is 'Test Craft', not 'Other'"):
+        game.session.expect("Other")
+    assert game.session.vessel_name == "Test Craft"  # a wrong vessel is never adopted
 
 
-def test_pause_is_a_method_not_a_tool(game: tuple[Session, FakeConnection, list[float]]) -> None:
-    session, conn, _ = game
-    assert "set_paused" not in [t["name"] for t in session.tools]
-    assert "pause" not in [t["name"] for t in session.tools]
-    assert session.paused is False
-    session.set_paused(True)
-    assert ("paused", True) in conn.rec.writes and session.paused is True
-    session.set_paused(False)
-    assert session.paused is False
-    conn.rec.refuse = "cannot pause while under acceleration"
-    with pytest.raises(FlightError, match="cannot pause"):
-        session.set_paused(True)
+def test_switching_vessel_ends_the_flight(game: FakeGame) -> None:
+    game.session.expect("Test Craft")
+    game.conn.space_center.active_vessel = FakeVessel(game.rec, "Other")
+    with pytest.raises(VesselLost, match="the active vessel changed from 'Test Craft' to 'Other'"):
+        game.session.call("status", {})
+    with pytest.raises(VesselLost):
+        game.session.call("set_throttle", {"value": 1})
+
+
+def test_a_vessel_that_is_gone_ends_the_flight(game: FakeGame) -> None:
+    game.session.expect("Test Craft")
+    game.conn.space_center.active_vessel = None
+    with pytest.raises(VesselLost, match="'Test Craft' is no longer in the game"):
+        game.session.call("stage", {})
+
+
+# ---- Launch -----------------------------------------------------------------------------------
+
+
+def test_launch_puts_the_craft_on_the_pad_without_recovering_anything(game: FakeGame) -> None:
+    assert game.session.launch("Test Rocket") == "Test Rocket"
+    assert game.conn.space_center.launched == [("Test Rocket", False)]
+    assert game.session.vessel_name == "Test Rocket"
+
+
+def test_launch_onto_an_occupied_pad_says_what_to_do(game: FakeGame) -> None:
+    game.rec.refuse = "Launch site not clear"
+    with pytest.raises(FlightError, match="the launch pad already holds a vessel"):
+        game.session.launch("Test Rocket")
+    assert game.session.vessel_name is None
+
+
+def test_launch_without_a_vessel_afterwards_is_an_error(game: FakeGame) -> None:
+    # The game accepts the launch and then has nothing active (it was left in the space centre).
+    def launch(name: str, recover: bool = True) -> None:
+        game.conn.space_center.launched.append((name, recover))
+
+    game.conn.space_center.launch_vessel_from_vab = launch  # type: ignore[method-assign]
+    game.conn.space_center.active_vessel = None
+    with pytest.raises(FlightError, match="the game reports no active vessel"):
+        game.session.launch("Test Rocket")
+    assert game.session.vessel_name is None
+
+
+# ---- Making the vessel safe -------------------------------------------------------------------
+
+
+def test_close_leaves_the_vessel_safe(game: FakeGame) -> None:
+    game.session.expect("Test Craft")
+    game.session.call("set_throttle", {"value": 1})
+    game.session.call("set_autopilot", {"pitch": 80, "heading": 90})
+    game.session.call("set_time_warp", {"rails": 4, "physics": 2})
+    game.rec.writes.clear()
+
+    assert game.session.close() == []
+    # The autopilot is disengaged before SAS is turned on: the game refuses SAS while it is engaged.
+    assert game.rec.writes == [
+        ("engaged", False), ("throttle", 0.0), ("sas_mode", "stability_assist"), ("sas", True)]
+    assert game.conn.space_center.rails_warp_factor == 0
+    assert game.conn.space_center.physics_warp_factor == 0
+    assert game.conn.closed and game.session.connected is False and game.session.vessel_name is None
+
+
+def test_close_reports_what_it_could_not_do_and_still_tries_the_rest(game: FakeGame) -> None:
+    game.session.expect("Test Craft")
+    game.session.call("set_throttle", {"value": 1})
+    game.rec.refuse = "the game is busy"
+    failed = game.session.close()
+    assert failed and all("the game is busy" in f for f in failed)
+    assert any(f.startswith("set the throttle to 0") for f in failed)
+    assert any(f.startswith("turn SAS on") for f in failed)
+
+
+def test_a_flight_that_changed_nothing_leaves_the_game_alone(game: FakeGame) -> None:
+    # Reading the vessel is not a change: there is nothing to undo, so nothing is written.
+    game.session.expect("Test Craft")
+    game.session.call("status", {})
+    game.session.call("wait", {"seconds": 1})
+    game.rec.writes.clear()
+    assert game.session.close() is None
+    assert game.rec.writes == [] and game.conn.closed
+
+
+def test_nothing_to_make_safe_is_not_a_failure(game: FakeGame) -> None:
+    assert game.session.close() is None  # no vessel was ever flown
+    game.session.expect("Test Craft")
+    game.conn.space_center.active_vessel = None  # destroyed, or the flight scene was left
+    assert game.session.close() is None
+
+
+def test_another_vessel_is_never_touched(game: FakeGame) -> None:
+    game.session.expect("Test Craft")
+    game.session.call("set_throttle", {"value": 1})
+    other = FakeVessel(game.rec, "Other")
+    game.conn.space_center.active_vessel = other
+    game.rec.writes.clear()
+    failed = game.session.close()
+    assert failed == ["'Test Craft' is no longer the active vessel, so its engine could not be switched off; "
+                      "whatever is active now was not touched"]
+    assert game.rec.writes == [] and other.control.throttle == 0.0
+
+
+def test_a_replaced_vessel_is_reported_even_when_nothing_was_changed(game: FakeGame) -> None:
+    game.session.expect("Test Craft")
+    game.conn.space_center.active_vessel = FakeVessel(game.rec, "Other")
+    failed = game.session.close()
+    assert failed == ["'Test Craft' is no longer the active vessel, so its engine could not be switched off; "
+                      "whatever is active now was not touched"]
+    assert game.rec.writes == []
+
+
+def test_a_session_can_be_used_again_after_close(game: FakeGame) -> None:
+    game.session.expect("Test Craft")
+    game.session.close()
+    game.conn.space_center.active_vessel = FakeVessel(game.rec, "Second")
+    assert game.session.expect("Second") == "Second"
+    assert game.session.call("status", {})["vessel"] == "Second"
+
+
+def test_the_fake_game_records_only_what_the_tools_write() -> None:
+    # Guards the doubles themselves: a plain attribute is not a recorded write.
+    rec = Recorder()
+    assert rec.writes == []
+    rec.set("throttle", 1.0)
+    assert rec.writes == [("throttle", 1.0)]
+    rec.refuse = "no"
+    with pytest.raises(RuntimeError):
+        rec.set("throttle", 0.0)

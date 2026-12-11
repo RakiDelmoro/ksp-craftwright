@@ -1,38 +1,44 @@
-"""The agent loop: an LLM designs a spacecraft by calling the harness's tools.
+"""The agent loops: an LLM designs a spacecraft, and an LLM flies one, by calling tools.
 
-The LLM is the designer. It is given the mission and a set of tools (see
-:mod:`craftwright.designtools`), and works by calling them: look parts up, analyse a design, fix
-what the analysis reports, build, write the flight script, finish. The harness runs each call and
-feeds the result back. Nothing here decides anything about the rocket.
+Designing (:func:`run`): the LLM is given the mission and the design tools (see
+:mod:`craftwright.designtools`) and works by calling them: look parts up, analyse a design, fix
+what the analysis reports, build, finish. The harness runs each call and feeds the result back.
+Nothing here decides anything about the rocket.
 
-The loop stops when the LLM calls ``finish``, when it answers without a tool call, or when it has
-used up its turns. A design that does not work out is not an error: the tools say what is wrong
-and the LLM tries again, within the turn limit.
+Flying (:func:`fly`): the LLM is given the mission, the craft's staging and the flight tools (see
+:mod:`craftwright.flighttools`) and flies the vessel that is in the game: read the state, set the
+throttle, stage, let the game run, read again. The game is paused while the LLM thinks and runs
+only inside a ``wait``. Whatever ends the flight, the vessel is left with its engine off and SAS
+holding.
 """
 
 from __future__ import annotations
 
+import json
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from . import designtools, missions
+from . import designtools, flighttools, missions
 from .llm import Client, LlmError, ToolTurn
 from .parts import Catalogue
 
-__all__ = ["AgentError", "DesignSession", "check", "run"]
+__all__ = ["AgentError", "DesignSession", "FlightSession", "check", "run", "fly"]
 
-MAX_TURNS = 60  # LLM turns: one tool call per turn is usual, so this is room for ~50 design steps
+MAX_TURNS = 60  # design: LLM turns; one tool call per turn is usual, so ~50 design steps
+MAX_FLIGHT_TURNS = 200  # flight: LLM turns; a launch to orbit takes a few dozen
 MAX_TOOL_ERRORS = 8  # a tool call the LLM got wrong this many times ends the session
 MAX_NUDGES = 2  # how often to ask a model that answered in plain text to carry on with tools
-NO_KOS = ("kOS is not installed: the parts list has no kOS computer, so no craft could run a flight "
-          "script; install kOS in the game, start it once, and rebuild the parts list")
-_NUDGE = ("You did not call a tool. If the craft is built and the flight script is written, call finish "
-          "with a short summary; otherwise make the next tool call.")
+FLIGHT_CONTEXT_TURNS = 16  # flight: the latest turns the LLM is shown; the brief is always shown
+_NUDGE = "You did not call a tool. If the work is done, call finish; otherwise make the next tool call."
 
 
 class AgentError(ValueError):
     """The LLM could not be reached, never finished the design, or the request cannot be run."""
+
+
+# ---- Designing --------------------------------------------------------------------------------
 
 
 @dataclass(slots=True)
@@ -49,20 +55,12 @@ class DesignSession:
 
     @property
     def finished(self) -> bool:
-        """True once the LLM called ``finish``, or stopped after building the craft and its script."""
-        return self.bench.done or (self.bench.built is not None and self.bench.script is not None)
+        """True once the LLM called ``finish``, or stopped after building the craft."""
+        return self.bench.done or self.bench.built is not None
 
     @property
     def built(self) -> dict[str, Any] | None:
         return self.bench.built
-
-    @property
-    def script(self) -> str | None:
-        return self.bench.script
-
-    @property
-    def script_warnings(self) -> list[str]:
-        return list(self.bench.script_warnings)
 
     def report(self) -> str:
         lines = [f"{self.mission.title}, crew {self.crew}: {self.turns} turns, {len(self.transcript)} tool calls"]
@@ -72,7 +70,6 @@ class DesignSession:
                          f"{b['total_delta_v']} m/s against {b['mission_delta_v']} m/s needed -> {b['craft_path']}")
         else:
             lines.append("no craft was built")
-        lines.append("flight script: " + ("written" if self.bench.script else "not written"))
         if self.bench.summary:
             lines.append(self.bench.summary)
         return "\n".join(lines)
@@ -88,21 +85,15 @@ How to work:
 1. Call mission_phases first. It lists the flight phases in order, the delta-v each needs, the
    thrust-to-weight ratio each must start with, and what the mission needs the craft to carry.
 2. Call list_parts for the roles you need (engine, tank, pod or probe, parachute, heat_shield,
-   leg, solar, antenna, kos, ...). Use part_info when you need a part's nodes and rules.
+   leg, solar, antenna, ...). Use part_info when you need a part's nodes and rules.
 3. Put a design together and call analyse. Read the problems it reports and fix them. Iterate
    until analyse returns ok=true. A stage that is short of delta-v needs more or bigger tanks or a
    better engine; a stage with too little thrust-to-weight needs a stronger engine or less mass.
 4. Call build. It writes the .craft file only if the design has no problems. Read the staging
-   table it returns: that is the order the flight script must use.
-5. Call kos_reference, then write_script with the kOS program that flies this craft through the
-   phases, using the staging order from build. The checker will tell you what is wrong with it.
-6. Call finish with a short summary. It is refused until the craft is built and the script is
-   written.
+   table it returns: that is the order the flight will stage in.
+5. Call finish with a short summary. It is refused until the craft is built.
 
 Facts about the game's parts that are easy to get wrong:
-- Every craft must carry exactly one kOS computer (role 'kos'), so the flight script has something
-  to run on. Put it in 'inline' directly under the command part, or in 'surface' on the command
-  part. Not on a lower stage: that stage is jettisoned and the flight ends there.
 - A stage must be one diameter all the way down. Stack nodes come in 0.625, 1.25, 2.5 and 3.75 m.
   To go from one diameter to the next you need an adapter part, and the harness inserts the
   right one for you when a lower stage is wider. A stage can never get narrower going down.
@@ -129,8 +120,8 @@ def _task(mission: missions.Mission, crew: int) -> str:
     )
 
 
-def check(mission: str | missions.Mission, crew: int, catalogue: Catalogue) -> missions.Mission:
-    """The mission a design run would fly, or an :class:`AgentError` saying why it cannot.
+def check(mission: str | missions.Mission, crew: int) -> missions.Mission:
+    """The mission a run would fly, or an :class:`AgentError` saying why it cannot.
 
     Checked before the first LLM call, so a bad request costs nothing.
     """
@@ -140,8 +131,6 @@ def check(mission: str | missions.Mission, crew: int, catalogue: Catalogue) -> m
         raise AgentError(str(exc)) from None
     if isinstance(crew, bool) or crew not in m.crew_options:
         raise AgentError(f"{m.title} takes {' or '.join(map(str, m.crew_options))} kerbals, not {crew!r}")
-    if not any(p.is_kos for p in catalogue.parts.values()):
-        raise AgentError(NO_KOS)
     return m
 
 
@@ -160,9 +149,9 @@ def run(
     """Let the LLM design a craft for ``mission`` and ``crew`` with the design tools.
 
     Raises :class:`AgentError` when the LLM cannot be reached or never finishes, and before any
-    LLM call when the mission is unknown or the parts list has no kOS computer.
+    LLM call when the mission or the crew count is not one the program knows.
     """
-    m = check(mission, crew, catalogue)
+    m = check(mission, crew)
     bench = designtools.Bench(catalogue, m, crew, out, name=name, seed=seed)
     session = DesignSession(m, crew, bench)
     say = on_event or (lambda _text: None)
@@ -214,12 +203,245 @@ def _describe(tool: str, result: Any) -> str:
             return (f"{tool}: {result.get('total_delta_v')} m/s against {result.get('mission_delta_v')} m/s needed, "
                     f"{result.get('part_count')} parts, {result.get('wet_mass_t')} t")
         return f"{tool} refused: " + "; ".join(result.get("problems", []))[:240]
-    if tool == "write_script":
-        if result.get("ok"):
-            return f"flight script accepted ({result.get('bytes')} bytes)"
-        return "flight script rejected: " + "; ".join(result.get("errors", []))[:240]
     if tool == "list_parts":
         return f"listed {result.get('count')} {result.get('role')} parts"
     if tool == "finish":
         return "finished"
     return tool
+
+
+# ---- Flying -----------------------------------------------------------------------------------
+
+
+_FLIGHT_SYSTEM = """\
+You are flying a spacecraft in Kerbal Space Program 1.12.5 through a set of tools. You do not
+write a script; you fly the vessel now, one tool call at a time, reading what the game reports.
+
+How the game behaves:
+- The game is paused while you think. It runs only inside a `wait` call, for as long as you ask,
+  and for a moment inside `stage`. Nothing you set takes effect on the vessel until the game runs.
+- Make a change, then `wait` a few seconds, then read the state the wait returns. While the engine
+  is burning, never wait more than 5 seconds; the vessel moves hundreds of metres in that time.
+- The throttle in status is what the game last applied; it changes one tick after you set it.
+- Set the throttle to 0 before each `stage` call: the game runs for a moment while the stage
+  fires, and the engine would burn at whatever throttle is set. After staging, set the throttle
+  you want.
+- Stage in the order of the staging table you were given. One `stage` call per press.
+- Point the vessel with set_autopilot (pitch above the horizon, compass heading) or set_sas.
+- Throttle is 0 to 1. Engines only burn once their stage has fired.
+- The tools cannot save, revert or recover. If the flight cannot go on, call end_flight and say why.
+
+How to work:
+1. Call status first and look at where the vessel is.
+2. Fly the mission phases in order. Call end_flight when the last phase is done, when the vessel
+   is destroyed, or when you cannot continue. Before ending, set the throttle to 0 and turn SAS on.
+
+Be careful and literal: do what the tools report, not what you expect. Keep thinking short.
+"""
+
+
+@dataclass(slots=True)
+class FlightSession:
+    """One flight: what the LLM did, why it ended, and how the vessel was left.
+
+    ``unsecured`` is None when there was nothing to make safe (the flight changed nothing, or the
+    vessel is no longer in the game), an empty list when the vessel was made safe, and otherwise
+    what could not be done.
+    """
+
+    mission: missions.Mission
+    vessel: str = ""
+    turns: int = 0
+    transcript: list[dict[str, Any]] = field(default_factory=list)
+    tool_errors: int = 0
+    nudges: int = 0
+    ended: str = ""  # why the flight ended
+    unsecured: list[str] | None = None
+
+    def report(self) -> str:
+        lines = [f"{self.mission.title}: flew {self.vessel or 'no vessel'} for {self.turns} turns, "
+                 f"{len(self.transcript)} tool calls"]
+        lines.append(f"ended: {self.ended or 'the flight is still running'}")
+        if self.unsecured:
+            lines.append("NOT secured: " + "; ".join(self.unsecured))
+        elif self.unsecured == []:
+            lines.append("the vessel is safe: engine off, SAS on, no time warp")
+        return "\n".join(lines)
+
+
+def _flight_task(mission: missions.Mission, crew: int, craft: str, staging: list[dict[str, Any]],
+                 state: dict[str, Any]) -> str:
+    who = "an uncrewed probe" if crew == 0 else f"a crew of {crew}"
+    lines = ["Fly this mission.", f"Mission: {mission.title}", mission.summary, f"Crew: {who}", "",
+             "Flight phases, in order:"]
+    for p in mission.phases:
+        lines.append(f"  {p.name:<10} on {p.body:<7} needs {p.delta_v:.0f} m/s: {p.note}")
+    lines += ["", f"The vessel is {craft!r}. Each staging press does, in order:"]
+    for row in staging:
+        what = [*(f"ignites {e}" for e in row["ignites_engines"]), *(f"decouples {e}" for e in row["decouples"]),
+                *(f"deploys {e}" for e in row["deploys_parachutes"])]
+        lines.append(f"  {row['press']}. {', '.join(what) or 'nothing'}")
+    lines += ["", "The vessel's state right now:", json.dumps(state, sort_keys=True), "",
+              "Start by calling status."]
+    return "\n".join(lines)
+
+
+def _trim(messages: list[dict[str, Any]], turns: int) -> list[dict[str, Any]]:
+    """The brief and the latest ``turns`` turns of the conversation.
+
+    A turn is an assistant message and whatever answered it (tool results, a nudge), so the
+    pairs a provider requires stay together. Older turns go: the state the LLM needs is in the
+    latest tool result, and a flight of a few hundred steps would otherwise outgrow any context
+    window.
+    """
+    starts = [i for i, m in enumerate(messages) if m.get("role") == "assistant"]
+    return messages if len(starts) <= turns else [messages[0], *messages[starts[-turns]:]]
+
+
+def _ask(client: Client, messages: list[dict[str, Any]], tools: Any, cancel: Any) -> ToolTurn | None:
+    """One LLM turn, abandoned as soon as ``cancel`` is set (None when it was).
+
+    The request runs in a daemon thread so that stopping a flight does not wait for the provider.
+    An abandoned request's answer is never used; it only holds a socket until it returns.
+    """
+    def request(system: str, messages: list[dict[str, Any]]) -> ToolTurn:
+        return client.complete_tools(system, messages, tools, max_tokens=2048, temperature=0.1)
+
+    if cancel is None:
+        return request(_FLIGHT_SYSTEM, messages)
+    outcome: list[Any] = []
+
+    def run() -> None:
+        try:
+            outcome.append(request(_FLIGHT_SYSTEM, messages))
+        except Exception as exc:  # re-raised in the flight's own thread below
+            outcome.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    while thread.is_alive():
+        if cancel.is_set():
+            return None
+        thread.join(0.2)
+    if isinstance(outcome[0], Exception):
+        raise outcome[0]
+    return outcome[0]
+
+
+def fly(
+    mission: str | missions.Mission,
+    crew: int,
+    craft: str,
+    staging: list[dict[str, Any]],
+    client: Client,
+    session: flighttools.Session,
+    *,
+    max_turns: int = MAX_FLIGHT_TURNS,
+    on_event: Callable[[str], None] | None = None,
+    cancel: Any | None = None,
+) -> FlightSession:
+    """Let the LLM fly the vessel that is active in the game, which must be called ``craft``.
+
+    ``staging`` is what each press of the staging key does. ``cancel`` is a
+    :class:`threading.Event` that ends the flight at once: a wait returns, an LLM request is
+    abandoned, no further tool call is made.
+
+    The session is closed before this returns, whatever happens: the vessel is left with its
+    engine off and SAS holding, and the game as the flight left it (paused). That cannot happen
+    when the process is killed outright or the connection drops; the README says what to do then.
+    """
+    say = on_event or (lambda _text: None)
+    messages: list[dict[str, Any]] = []
+    try:
+        m = check(mission, crew)
+    except AgentError:
+        session.close()
+        raise
+    result = FlightSession(m)
+    try:
+        try:
+            result.vessel = session.expect(craft)
+            state = session.call("status", {})
+        except flighttools.FlightError as exc:
+            result.ended = str(exc)  # no vessel to fly: nothing was done, and nothing to make safe
+            return result
+        messages.append({"role": "user", "content": _flight_task(m, crew, craft, staging, state)})
+        try:
+            session.set_paused(True)  # from here on the vessel only moves inside a wait
+        except flighttools.FlightError as exc:
+            result.ended = f"the game could not be paused: {exc}"
+            return result
+        for _ in range(max_turns):
+            if cancel is not None and cancel.is_set():
+                result.ended = "the flight was stopped"
+                break
+            try:
+                turn = _ask(client, _trim(messages, FLIGHT_CONTEXT_TURNS), session.tools, cancel)
+            except LlmError as exc:
+                result.ended = f"the LLM did not answer: {exc}"
+                break
+            if turn is None or (cancel is not None and cancel.is_set()):
+                result.ended = "the flight was stopped"  # the answer is not used
+                break
+            result.turns += 1
+            messages.append(turn.message)
+            if turn.text:
+                say(turn.text)
+            if not turn.calls:  # the model answered in plain text
+                if session.ended is not None or result.nudges >= MAX_NUDGES:
+                    break
+                result.nudges += 1
+                messages.append({"role": "user", "content": (
+                    "You did not call a tool. If the flight is over, call end_flight with the reason; "
+                    "otherwise make the next tool call.")})
+                continue
+            results: list[Any] = []
+            lost = ""
+            stopped = False
+            for call in turn.calls:
+                if cancel is not None and cancel.is_set():
+                    stopped = True
+                    break
+                try:
+                    answer = session.call(call.name, call.arguments)
+                except flighttools.VesselLost as exc:
+                    lost = str(exc)
+                    break
+                except flighttools.FlightError as exc:
+                    result.tool_errors += 1
+                    answer = {"error": str(exc)}
+                    say(f"{call.name}: {exc}")
+                else:
+                    say(_describe_flight(call.name, answer))
+                result.transcript.append({"tool": call.name, "arguments": call.arguments, "result": answer})
+                results.append(answer)
+            if lost or stopped:
+                result.ended = lost or "the flight was stopped"
+                break
+            messages.extend(client.tool_results(turn, results))
+            if session.ended is not None:
+                break
+            if result.tool_errors >= MAX_TOOL_ERRORS:
+                result.ended = f"the LLM called tools wrongly {result.tool_errors} times; giving up"
+                break
+        else:
+            result.ended = f"the flight reached its {max_turns}-turn limit"
+        if not result.ended:
+            result.ended = session.ended or "the LLM stopped without ending the flight"
+    finally:
+        result.unsecured = session.close()
+    return result
+
+
+def _describe_flight(tool: str, result: Any) -> str:
+    """One line for the GUI about what a flight tool call did."""
+    if not isinstance(result, dict):
+        return tool
+    if tool in ("status", "wait"):
+        line = (f"{tool}: altitude {result.get('altitude')} m, vertical speed {result.get('vertical_speed')} m/s, "
+                f"stage {result.get('stage')}, throttle {result.get('throttle')}, "
+                f"fuel {result.get('fuel')}, situation {result.get('situation')}")
+        return line if "warning" not in result else f"{line} ({result['warning']})"
+    if tool == "end_flight":
+        return f"ended: {result.get('reason')}"
+    return f"{tool}: " + json.dumps(result, sort_keys=True)[:160]

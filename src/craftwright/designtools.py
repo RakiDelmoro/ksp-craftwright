@@ -10,7 +10,7 @@ A design is a plain object (see :data:`DESIGN_SCHEMA`):
 
 * ``command``: the part that carries the crew, or the probe core.
 * ``top``: parts stacked on top of the command part, bottom one first (usually a parachute).
-* ``inline``: parts stacked under the command part, top to bottom (a kOS computer, a heat shield).
+* ``inline``: parts stacked under the command part, top to bottom (a heat shield, a battery).
 * ``surface``: parts on the side of the command part or of a stage's lowest tank (solar panels,
   antennas, legs).
 * ``stages``: top stage first; each has an ``engine``, its ``tanks`` top to bottom, and the
@@ -19,9 +19,6 @@ A design is a plain object (see :data:`DESIGN_SCHEMA`):
 ``analyse`` reports what a design works out to without writing anything; ``build`` writes the file
 when the design checks out. Both return ``ok`` and a list of ``problems`` rather than raising, so
 the LLM can correct the design and try again.
-
-A design must carry exactly one kOS computer: it is what runs the flight script, and it has to be
-on a part that is never jettisoned.
 """
 
 from __future__ import annotations
@@ -33,7 +30,6 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from . import craft as craftmod
-from . import kossyntax
 from .llm import validate
 from .missions import BODIES, G0, Mission, Phase
 from .parts import Catalogue, Part
@@ -58,7 +54,7 @@ DIAMETER = {0: 0.625, 1: 1.25, 2: 2.5, 3: 3.75}
 _DIAMETER_TO_SIZE = {v: k for k, v in DIAMETER.items()}
 ROLES = (
     "engine", "tank", "pod", "probe", "decoupler", "separator", "parachute", "radial_parachute",
-    "heat_shield", "leg", "solar", "antenna", "battery", "rcs", "kos", "adapter", "clamp",
+    "heat_shield", "leg", "solar", "antenna", "battery", "rcs", "adapter", "clamp",
 )
 
 
@@ -183,8 +179,6 @@ def _record(part: Part, density: Mapping[str, float]) -> dict[str, Any]:
         rec["range_m"] = part.antenna_range
     if part.is_rcs:
         rec["rcs_power_kN"] = part.rcs_power
-    if part.is_kos:
-        rec["kos"] = {"disk_bytes": part.kos_disk}  # how large a boot script the processor can hold
     if part.is_heat_shield:
         rec["ablator"] = round(part.resources.get("Ablator", (0.0, 0.0))[1])
     if part.is_leg:
@@ -211,7 +205,6 @@ def _role_matches(part: Part) -> dict[str, bool]:
         "antenna": part.is_antenna and part.allow_surface and not part.is_command,
         "battery": part.is_battery and (part.allow_surface or stack),
         "rcs": part.is_rcs and part.allow_surface,
-        "kos": part.is_kos,
         "adapter": stack and node_size(part, "top") is not None and node_size(part, "bottom") is not None
         and node_size(part, "top") != node_size(part, "bottom") and not part.is_pod,
         "clamp": part.is_launch_clamp,
@@ -266,7 +259,7 @@ DESIGN_SCHEMA: dict[str, Any] = {
         "top": {"type": "array", "items": {"type": "string"},
                 "description": "Parts stacked on top of the command part, bottom one first (usually one parachute)."},
         "inline": {"type": "array", "items": {"type": "string"},
-                   "description": "Parts stacked under the command part, top to bottom (a kOS computer, a heat shield)."},
+                   "description": "Parts stacked under the command part, top to bottom (a heat shield, a battery)."},
         "surface": {"type": "array", "items": _SURFACE_SCHEMA,
                     "description": "Parts attached to the side of the command part or of a stage's lowest tank."},
         "stages": {"type": "array", "items": _STAGE_SCHEMA, "minItems": 1,
@@ -288,7 +281,7 @@ TOOLS: tuple[dict[str, Any], ...] = (
                                         "command parts. probe: uncrewed cores. decoupler: stack decouplers. separator: "
                                         "omni separators. parachute: stack parachutes. radial_parachute: surface "
                                         "parachutes. heat_shield, leg, solar, antenna, battery, rcs: surface or stack "
-                                        "parts of that kind. kos: kOS flight computers. adapter: parts joining two "
+                                        "parts of that kind. adapter: parts joining two "
                                         "diameters. clamp: launch clamps."},
                 "diameter_m": {"type": "number", "enum": [0.625, 1.25, 2.5, 3.75],
                                "description": "Only parts whose stack node has this diameter."},
@@ -337,27 +330,6 @@ TOOLS: tuple[dict[str, Any], ...] = (
         },
     },
     {
-        "name": "kos_reference",
-        "description": "The verified kOS 1.6.0.1 language reference: syntax, every suffix and function a flight "
-                       "program may use, and the safety rules a boot script must follow. Call it before writing "
-                       "the flight script, and use only the names it lists.",
-        "parameters": {"type": "object", "additionalProperties": False, "properties": {}},
-    },
-    {
-        "name": "write_script",
-        "description": "Submit the kOS flight program for the built craft. It is checked for syntax, unknown names "
-                       "and safety problems, and for fitting the kOS processor's disk; it is written next to the "
-                       "craft only when the checker finds no errors. Returns the checker's errors and warnings. "
-                       "The program runs as the boot file of the craft's kOS computer, so it starts the moment the "
-                       "craft appears on the launch pad: begin with 'wait until ship:unpacked.'; stage with 'stage.' "
-                       "and wait for 'stage:ready' before staging again, in the order build's staging table gives; "
-                       "end with the throttle at zero, steering unlocked and SAS on. Call kos_reference first.",
-        "parameters": {
-            "type": "object", "additionalProperties": False, "required": ["program"],
-            "properties": {"program": {"type": "string", "description": "The whole Kerboscript program, plain text."}},
-        },
-    },
-    {
         "name": "finish",
         "description": "End the design session with a short summary of what was built.",
         "parameters": {
@@ -372,9 +344,9 @@ _BY_NAME = {t["name"]: t for t in TOOLS}
 def _name_problem(name: str) -> str | None:
     """Why a craft name cannot be used, or None when it can.
 
-    The name is the craft file's name and the kOS boot file's name (``/boot/<name>.ks``), so it
-    has to be one path segment Windows and kOS both accept: no ``/`` or ``\\``, no trailing dot
-    or space (Windows drops them), and short enough for a path under the KSP folder.
+    The name is the craft file's name, so it has to be one path segment Windows accepts: no ``/``
+    or ``\\``, no trailing dot or space (Windows drops them), and short enough for a path under
+    the KSP folder.
     """
     if not name or len(name) > 60 or not _NAME.fullmatch(name) or name[-1] in " .":
         return (f"craft name {name!r} cannot be used: use 1 to 60 letters, digits, spaces, '_', '-' and '.', "
@@ -422,8 +394,6 @@ class Bench:
     name: str = ""
     seed: int = 0
     built: dict[str, Any] | None = None
-    script: str | None = None
-    script_warnings: list[str] = field(default_factory=list)
     done: bool = False
     summary: str = ""
 
@@ -528,12 +498,6 @@ class Bench:
             return {"ok": False, "problems": [str(exc)]}
         if problems:
             return {"ok": False, "problems": problems}
-        # The one kOS computer runs the boot script named after the craft. kOS looks the name up
-        # in its archive's boot folder when the craft is launched.
-        boot = f"/boot/{name}.ks"
-        for part in c.parts:
-            if self.catalogue[part.name].is_kos and part.boot_file is None:
-                part.boot_file = boot
         self.out.mkdir(parents=True, exist_ok=True)
         path = self.out / f"{name}.craft"
         try:
@@ -551,42 +515,9 @@ class Bench:
         self.built = report
         return report
 
-    def _kos_reference(self, args: dict[str, Any]) -> dict[str, Any]:
-        return {"reference": kossyntax.REFERENCE}
-
-    def _write_script(self, args: dict[str, Any]) -> dict[str, Any]:
-        if self.built is None:
-            return {"ok": False, "errors": ["build the craft first"], "warnings": []}
-        program = str(args["program"]).strip() + "\n"
-        diagnostics = kossyntax.check(program)
-        errors = [f"line {d.line}, column {d.col}: {d.message}" for d in diagnostics if d.severity == "error"]
-        warnings = [f"line {d.line}: {d.message}" for d in diagnostics if d.severity == "warning"]
-        # kOS copies the boot file onto the processor's own disk when the craft is launched, and
-        # leaves it behind if it does not fit, so the script would never run.
-        kos = self.built["kos"]
-        size = len(program.encode("utf-8"))
-        if size > kos["disk_bytes"]:
-            errors.append(f"the program is {size} bytes but the disk of {kos['part']} holds {kos['disk_bytes']}; "
-                          "shorten the program or build the craft with a processor that has a bigger disk")
-        if errors:
-            return {"ok": False, "errors": errors, "warnings": warnings}
-        path = self.out / f"{self.name}.ks"
-        try:
-            path.write_text(program, encoding="utf-8", newline="\n")
-        except OSError as exc:
-            return {"ok": False, "errors": [f"the flight script could not be written: {exc}"], "warnings": warnings}
-        self.script = program
-        self.script_warnings = warnings
-        return {"ok": True, "script_path": str(path), "bytes": size, "errors": [], "warnings": warnings}
-
     def _finish(self, args: dict[str, Any]) -> dict[str, Any]:
-        missing = []
         if self.built is None:
-            missing.append("build the craft")
-        if self.script is None:
-            missing.append("write the flight script")
-        if missing:
-            return {"ok": False, "problems": ["before finishing, " + " and ".join(missing)]}
+            return {"ok": False, "problems": ["before finishing, build the craft"]}
         self.done = True
         self.summary = str(args["summary"])
         return {"ok": True, "finished": True, "summary": self.summary}
@@ -687,8 +618,8 @@ class Bench:
         if not cmd.is_command:
             problems.append(f"{cmd.name} is not a command part")
 
-        # Where each part sits, so a refusal can say where the offending part is. "stage1" is the
-        # top stage: nothing decouples it, so what sits there stays with the craft to the end.
+        # Where each part sits. "stage1" is the top stage: nothing decouples it, so what sits
+        # there stays with the craft to the end.
         located: list[tuple[Part, str]] = [(cmd, "the command part")]
         payload_parts: list[Part] = [cmd]
         for key in ("top", "inline"):
@@ -700,6 +631,7 @@ class Bench:
                     payload_parts.append(p)
                     located.append((p, f"the '{key}' list"))
         surface_parts: list[Part] = []
+        surface_on: dict[str, list[Part]] = {}  # where a surface part rides: "command" or "stageN"
         for item in design.get("surface") or []:
             p = cat.get(str(item.get("part", "")))
             if p is None:
@@ -708,36 +640,18 @@ class Bench:
             on = str(item.get("on", "command"))
             for _ in range(int(item.get("count", 1))):
                 surface_parts.append(p)
+                surface_on.setdefault(on, []).append(p)
                 located.append((p, f"the surface of {on}"))
 
         stages, stage_problems = self._stages(design)
         problems.extend(stage_problems)
         if stage_problems and not stages:
             return {"ok": False, "problems": problems}
+        for on, parts in surface_on.items():
+            if on != "command" and not (on.startswith("stage") and on[5:].isdigit() and 1 <= int(on[5:]) <= len(stages)):
+                problems.append(f"surface part {parts[0].name}: 'on' must be 'command' or 'stageN' (N = 1..{len(stages)})")
         for s in stages:
             located.extend((q, f"stage{s.index}") for q in s.parts())
-
-        # The flight script runs on the craft's kOS computer. There must be exactly one, and it
-        # must stay with the craft: every processor runs the boot file, so two would fly the craft
-        # at the same time, and one on a stage that is jettisoned would end the flight there.
-        computers = [(p, where) for p, where in located if p.is_kos]
-        kos: dict[str, Any] | None = None
-        if not any(p.is_kos for p in cat.parts.values()):
-            problems.append("kOS is not installed: the parts list has no kOS computer, so no craft could run a "
-                            "flight script; install kOS in the game and rebuild the parts list")
-        elif not computers:
-            problems.append("the craft carries no kOS computer; add one (list_parts with role 'kos') under the "
-                            "command part in 'inline', or in 'surface' on the command part")
-        elif len(computers) > 1:
-            problems.append(f"the craft carries {len(computers)} kOS computers "
-                            f"({', '.join(sorted({p.name for p, _ in computers}))}); each one runs the boot script, "
-                            "so they would fly the craft at the same time; keep exactly one")
-        elif computers[0][1] not in _STAYS:
-            part, where = computers[0]
-            problems.append(f"the kOS computer {part.name} is on {where}, which is jettisoned; the flight "
-                            "script would stop there; put it on the command part")
-        else:
-            kos = {"part": computers[0][0].name, "disk_bytes": computers[0][0].kos_disk}
 
         # What the mission needs is the LLM's call, so a missing item is a note, not a problem.
         notes = [f"the mission needs {need.replace('_', ' ')} and no part that stays with the craft provides it"
@@ -767,11 +681,13 @@ class Bench:
                 problems.append(f"top: {p.name} has no bottom node, so it cannot sit on top of the command part")
 
         # Masses: each stage's payload is everything above it. A stack decoupler separates at its
-        # top node, so it stays with the stage below and is part of that stage's dry mass.
-        above = sum(wet_mass(p, cat.density) for p in payload_parts + surface_parts)
+        # top node, so it stays with the stage below and is part of that stage's dry mass. A part
+        # on a stage's side rides on that stage, so it weighs on that stage, not on the one above.
+        above = sum(wet_mass(p, cat.density) for p in payload_parts + surface_on.get("command", []))
         for s in stages:
             s.payload = above
-            s.dry = sum(p.mass for p in s.parts()) + (s.decoupler_above.mass if s.decoupler_above else 0.0)
+            s.dry = (sum(p.mass for p in s.parts()) + (s.decoupler_above.mass if s.decoupler_above else 0.0)
+                     + sum(wet_mass(p, cat.density) for p in surface_on.get(f"stage{s.index}", [])))
             s.prop = sum(propellant(p, cat.density) for p in s.parts())
             above += s.dry + s.prop
 
@@ -823,12 +739,12 @@ class Bench:
                 "wet_mass_t": round(s.payload + s.dry + s.prop, 2),
             })
 
-        total_wet = sum(wet_mass(p, cat.density) for p in payload_parts + surface_parts) + sum(s.dry + s.prop for s in stages)
+        total_wet = sum(wet_mass(p, cat.density) for p in payload_parts + surface_on.get("command", [])) + sum(
+            s.dry + s.prop for s in stages)
         return {
             "ok": not problems,
             "problems": problems,
             "notes": notes,
-            "kos": kos,
             "stages": reports,
             "total_delta_v": round(sum(s.delta_v for s in stages)),
             "mission_delta_v": round(self.mission.total_delta_v),
@@ -842,21 +758,18 @@ class Bench:
         cat = self.catalogue
         cmd = cat[str(design["command"])]
         out: list[craftmod.Placement] = [craftmod.Placement(cmd.name, parent=None)]
-        boot = f"/boot/{self.name}.ks"
 
         # The command part is the root. What goes on top of it is listed bottom-most first, so it
         # is built outward from the command part; what goes under it is listed top first.
         parent = cmd.name
         for i, n in enumerate(design.get("top") or []):
             part = cat[str(n)]
-            out.append(craftmod.Placement(part.name, id=f"top{i}", parent=parent, parent_node="top", child_node="bottom",
-                                          boot_file=boot if part.is_kos else None))
+            out.append(craftmod.Placement(part.name, id=f"top{i}", parent=parent, parent_node="top", child_node="bottom"))
             parent = f"top{i}"
         parent = cmd.name
         for i, n in enumerate(design.get("inline") or []):
             part = cat[str(n)]
-            out.append(craftmod.Placement(part.name, id=f"inline{i}", parent=parent, parent_node="bottom", child_node="top",
-                                          boot_file=boot if part.is_kos else None))
+            out.append(craftmod.Placement(part.name, id=f"inline{i}", parent=parent, parent_node="bottom", child_node="top"))
             parent = f"inline{i}"
 
         stages, problems = self._stages(design)
@@ -897,8 +810,7 @@ class Bench:
                 n += 1
                 out.append(craftmod.Placement(
                     part.name, id=f"surface{n}", attach="surface", parent=cmd.name if on == "command" else lowest_tank[int(on[5:])],
-                    azimuth_deg=(start + 360.0 * k / count) % 360.0, height=height,
-                    boot_file=boot if part.is_kos else None))
+                    azimuth_deg=(start + 360.0 * k / count) % 360.0, height=height))
         return out
 
     def _events(self, c: craftmod.Craft, placements: list[craftmod.Placement]) -> list[list[int]]:

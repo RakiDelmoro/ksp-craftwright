@@ -7,6 +7,7 @@ import time and sends nothing anywhere except the ``base_url`` the caller config
 from __future__ import annotations
 
 import json
+import math
 import os
 import urllib.error
 import urllib.parse
@@ -1012,6 +1013,11 @@ def _validate(instance: Any, schema: Any, path: str, problems: list[str]) -> Non
             return
 
     if _is_number(instance):
+        if not math.isfinite(instance):
+            # JSON has no NaN or infinity: such a value can never come from a model, and sending
+            # it to a tool would pass a number the schema's bounds cannot describe.
+            problems.append(f"{path}: {_show(instance)} is not a finite number")
+            return
         minimum = schema.get("minimum")
         if _is_number(minimum) and instance < minimum:
             problems.append(f"{path}: {_show(instance)} is below the minimum {minimum}")

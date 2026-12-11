@@ -33,9 +33,6 @@ def _cmd_catalogue(args: argparse.Namespace) -> int:
           f"{'' if cat.verified else ' (not checked against a KSP.log)'} -> {target}")
     for w in cat.warnings:
         print(f"warning: {w}")
-    if not any(p.is_kos for p in cat.parts.values()):
-        print("warning: no kOS computer in the parts list; install kOS in the game and copy its GameData/kOS "
-              "folder and the new KSP.log, or no craft can run a flight script", file=sys.stderr)
     return 0
 
 
@@ -49,9 +46,11 @@ def _cmd_missions(args: argparse.Namespace) -> int:
 def _cmd_design(args: argparse.Namespace) -> int:
     paths = _paths(args)
     cat = parts.load(paths.ksp_data)
+    agent.check(args.mission, args.crew)  # before anything is created or asked
+    client = Client(_provider())
     paths.out.mkdir(parents=True, exist_ok=True)
     session = agent.run(
-        args.mission, args.crew, cat, Client(_provider()), paths.out,
+        args.mission, args.crew, cat, client, paths.out,
         max_turns=args.max_turns, on_event=lambda line: print(line, flush=True),
     )
     print()
@@ -90,7 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("catalogue", help="read the install and write out/catalogue.json").set_defaults(run=_cmd_catalogue)
     sub.add_parser("missions", help="list the mission presets").set_defaults(run=_cmd_missions)
 
-    p = sub.add_parser("design", help="have the LLM design a craft and write its .craft file and kOS script")
+    p = sub.add_parser("design", help="have the LLM design a craft for a mission and write its .craft file")
     p.add_argument("mission", choices=[m.id for m in missions.menu()])
     p.add_argument("--crew", type=int, default=1, help="0 for a probe")
     p.add_argument("--max-turns", type=int, default=agent.MAX_TURNS, help="how many LLM turns to allow")

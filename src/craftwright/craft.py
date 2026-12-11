@@ -211,7 +211,6 @@ class CraftPart:
     symmetry: list[int] = field(default_factory=list)  # indices of the other copies
     uid: int = 0
     resources: dict[str, tuple[float, float]] | None = None  # None = prefab amounts
-    boot_file: str | None = None  # kOS processor boot script
 
     def __post_init__(self) -> None:
         if self.attach not in ("root", "stack", "surface"):
@@ -293,7 +292,6 @@ class Placement:
     radius: float | None = None  # surface: from the parent's axis; None = its bulkhead radius
     tilt_deg: float = 0.0  # surface: 0 = straight out of the side
     ignite: int = -1
-    boot_file: str | None = None
     group: str = ""  # which stage this part belongs to; "" = not staged by group
 
     def __post_init__(self) -> None:
@@ -438,8 +436,7 @@ def place(name: str, placements: list[Placement], catalogue: Catalogue, *, seed:
     def build(p: Placement) -> None:
         info = catalogue[p.name]
         if p.parent is None:
-            parts.append(CraftPart(p.name, (0.0, 0.0, 0.0), IDENTITY, None, "root", ignite=p.ignite,
-                                   uid=new_uid(), boot_file=p.boot_file))
+            parts.append(CraftPart(p.name, (0.0, 0.0, 0.0), IDENTITY, None, "root", ignite=p.ignite, uid=new_uid()))
         else:
             pi = index[p.parent]
             parent = parts[pi]
@@ -456,8 +453,7 @@ def place(name: str, placements: list[Placement], catalogue: Catalogue, *, seed:
                 if cnode not in info.nodes:
                     raise CraftError(f"{p.name} has no node {cnode!r}")
                 pos, rot = stack_child(parent.pos, parent.rot, pinfo, pnode, info, cnode)
-                parts.append(CraftPart(p.name, pos, rot, pi, "stack", pnode, cnode, ignite=p.ignite,
-                                       uid=new_uid(), boot_file=p.boot_file))
+                parts.append(CraftPart(p.name, pos, rot, pi, "stack", pnode, cnode, ignite=p.ignite, uid=new_uid()))
             elif p.attach == "surface":
                 if not info.allow_surface:
                     raise CraftError(f"{p.name} cannot be attached to another part's surface")
@@ -465,8 +461,7 @@ def place(name: str, placements: list[Placement], catalogue: Catalogue, *, seed:
                     raise CraftError(f"{pinfo.name} does not take parts on its surface")
                 pos, rot = surface_child(parent.pos, parent.rot, pinfo, info, p.azimuth_deg,
                                          p.height, p.radius, p.tilt_deg)
-                parts.append(CraftPart(p.name, pos, rot, pi, "surface", ignite=p.ignite,
-                                       uid=new_uid(), boot_file=p.boot_file))
+                parts.append(CraftPart(p.name, pos, rot, pi, "surface", ignite=p.ignite, uid=new_uid()))
             else:
                 raise CraftError(f"{p.name}: attach must be stack or surface, not {p.attach!r}")
         assert p.id is not None
@@ -715,14 +710,6 @@ def _part_node(craft: Craft, i: int, catalogue: Catalogue) -> Node:
     n.nodes.append(Node("EVENTS"))
     n.nodes.append(Node("ACTIONS"))
     n.nodes.append(Node("PARTDATA"))
-    if p.boot_file is not None:
-        m = Node("MODULE")
-        m.add("name", "kOSProcessor")
-        m.add("isEnabled", "True")
-        m.add("bootFile", p.boot_file)
-        m.add("stagingEnabled", "True")
-        m.add("activated", "True")
-        n.nodes.append(m)
     for name, (amount, max_amount) in (p.resources or {}).items():
         r = Node("RESOURCE")
         r.add("name", name)
@@ -803,8 +790,8 @@ def read(text: str) -> Craft:
 
     ``link`` lines decide who is whose child; the child's own ``attN``/``srfN`` line then says on
     which node. Module state and other editor bookkeeping are dropped (the game rebuilds them from
-    the part prefabs), except a kOS processor's boot file. Inconsistencies in the file are
-    recorded in :attr:`Craft.notes` rather than raised.
+    the part prefabs). Inconsistencies in the file are recorded in :attr:`Craft.notes` rather
+    than raised.
     """
     doc = parse(text)
     blocks = doc.children("PART")
@@ -833,10 +820,6 @@ def read(text: str) -> Craft:
         p.drop = _int(n.get("dstg"))
         p.order = _int(n.get("sidx"))
         p.sep_index = _int(n.get("sepI"))
-        for m in n.children("MODULE"):
-            if m.get("name") == "kOSProcessor":
-                b = m.get("bootFile")
-                p.boot_file = None if b in (None, "", "None") else b
         res = {}
         for r in n.children("RESOURCE"):
             if r.get("name"):

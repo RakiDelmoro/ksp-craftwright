@@ -1,18 +1,30 @@
-"""The agent loop: the LLM designs by calling tools, and the harness runs them and answers back."""
+"""The agent loops: the LLM designs by calling tools, and flies by calling tools.
+
+Both loops run against a scripted LLM (see ``conftest``), so no network is involved; the tools,
+the loops and the file writing are the real ones.
+"""
 
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from typing import Any, Callable
 
 import pytest
 
-from craftwright import agent, craft as craftmod, parts
+from craftwright import agent, craft as craftmod, flighttools, parts
 from craftwright.llm import ToolCall, ToolTurn
-from conftest import CHUTE, PROGRAM, Broken, Scripted, plan_for
+from conftest import CHUTE, Broken, FakeGame, FakeVessel, Scripted, plan_for
 
-Install = Callable[..., Path]
+Install = Callable[[], Path]
+
+STAGING = [{"press": 1, "stage_number": 1, "activates": ["engine1"], "ignites_engines": ["engine1"],
+            "decouples": [], "deploys_parachutes": []},
+           {"press": 2, "stage_number": 0, "activates": ["chute"], "ignites_engines": [],
+            "decouples": [], "deploys_parachutes": ["chute"]}]
+FLIGHT = [("status", {}), ("set_throttle", {"value": 1}), ("stage", {}), ("wait", {"seconds": 3}),
+          ("set_throttle", {"value": 0}), ("end_flight", {"reason": "orbit reached"})]
 
 
 @pytest.fixture()
@@ -20,43 +32,43 @@ def catalogue(install: Install) -> parts.Catalogue:
     return parts.load(install())
 
 
-def test_a_run_designs_builds_and_writes_both_files(catalogue: parts.Catalogue, tmp_path: Path) -> None:
+# ---- Designing --------------------------------------------------------------------------------
+
+
+def test_a_run_designs_and_writes_the_craft(catalogue: parts.Catalogue, tmp_path: Path) -> None:
     client = Scripted(plan_for(CHUTE, "Orbiter"))
     lines: list[str] = []
     session = agent.run("lko_chute", 1, catalogue, client, tmp_path / "out", on_event=lines.append)
 
     assert session.finished and session.bench.done
-    assert session.turns == 7
+    assert session.turns == 5
     assert [entry["tool"] for entry in session.transcript] == [
-        "mission_phases", "list_parts", "analyse", "build", "kos_reference", "write_script", "finish"]
+        "mission_phases", "list_parts", "analyse", "build", "finish"]
     assert session.built is not None
     craft_path = tmp_path / "out" / "Orbiter.craft"
     assert Path(session.built["craft_path"]) == craft_path and craft_path.is_file()
-    assert (tmp_path / "out" / "Orbiter.ks").read_text(encoding="utf-8") == PROGRAM
-    assert session.script == PROGRAM and session.script_warnings == []
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["Orbiter.craft"]
     assert session.bench.summary == "One stage and a chute."
 
     back = craftmod.read(craft_path.read_text(encoding="utf-8"))
     assert craftmod.check(back, catalogue) == []
-    assert [p.boot_file for p in back.parts if p.name == "kos"] == ["/boot/Orbiter.ks"]
+    assert [row["press"] for row in session.built["staging"]] == [1, 2]
 
     assert lines[0] == "mission_phases"
-    assert "listed 1 kos parts" in lines
-    assert any(line.startswith("analyse: ") and "against 3870 m/s needed, 13 parts" in line for line in lines)
-    assert any(line.startswith("build: ") and "against 3870 m/s needed, 13 parts" in line for line in lines)
-    assert f"flight script accepted ({len(PROGRAM)} bytes)" in lines
+    assert "listed 4 engine parts" in lines
+    assert any(line.startswith("analyse: ") and "against 3870 m/s needed, 12 parts" in line for line in lines)
+    assert any(line.startswith("build: ") and "against 3870 m/s needed, 12 parts" in line for line in lines)
     assert lines[-1] == "finished"
-    assert "built Orbiter: 13 parts" in session.report()
+    assert "built Orbiter: 12 parts" in session.report()
 
 
 def test_the_llm_is_given_the_mission_the_tools_and_every_result(catalogue: parts.Catalogue, tmp_path: Path) -> None:
     client = Scripted(plan_for(CHUTE))
     session = agent.run("lko_chute", 1, catalogue, client, tmp_path / "out")
 
-    assert "exactly one kOS computer" in client.systems[0]
+    assert "spacecraft designer" in client.systems[0] and "kOS" not in client.systems[0]
     offered = [tool["name"] for tool in client.tool_lists[0]]
-    assert offered == ["list_parts", "part_info", "mission_phases", "analyse", "build", "kos_reference",
-                       "write_script", "finish"]
+    assert offered == ["list_parts", "part_info", "mission_phases", "analyse", "build", "finish"]
     assert {entry["tool"] for entry in session.transcript} <= set(offered)
     assert client.tool_lists == [client.tool_lists[0]] * len(client.tool_lists)  # the same tools every turn
 
@@ -70,8 +82,8 @@ def test_the_llm_is_given_the_mission_the_tools_and_every_result(catalogue: part
     assert json.loads(second[2]["content"])["mission"] == "Orbit and return (parachute)"
 
     # The loop ends on finish, so the finish result is the one answer never sent back.
-    assert len(client.requests) == 7
-    assert json.loads(client.requests[-1][-1]["content"])["script_path"].endswith("Test Rocket.ks")
+    assert len(client.requests) == 5
+    assert json.loads(client.requests[-1][-1]["content"])["craft_name"] == "Test Rocket"
     assert session.transcript[-1] == {"tool": "finish", "arguments": {"summary": "One stage and a chute."},
                                       "result": {"ok": True, "finished": True, "summary": "One stage and a chute."}}
 
@@ -96,29 +108,28 @@ def test_several_tool_calls_in_one_turn_are_answered_in_order(catalogue: parts.C
                 for c in calls]}
             return ToolTurn("", calls, message)
 
-    client = Pair([("mission_phases", {}), ("list_parts", {"role": "kos"})], plan_for(CHUTE)[2:])
+    client = Pair([("mission_phases", {}), ("list_parts", {"role": "tank"})], plan_for(CHUTE)[2:])
     session = agent.run("lko_chute", 1, catalogue, client, tmp_path / "out")
 
     assert [entry["tool"] for entry in session.transcript][:2] == ["mission_phases", "list_parts"]
     answers = client.requests[1][-2:]
     assert [m["tool_call_id"] for m in answers] == ["pair_0", "pair_1"]
     assert json.loads(answers[0]["content"])["mission"] == "Orbit and return (parachute)"
-    assert json.loads(answers[1]["content"])["count"] == 1
+    assert json.loads(answers[1]["content"])["count"] == 2
     assert session.finished
 
 
 def test_a_refused_design_is_corrected_and_the_run_goes_on(catalogue: parts.Catalogue, tmp_path: Path) -> None:
     plan = [
-        ("analyse", {"design": {**CHUTE, "inline": ["shield"]}}),
+        ("analyse", {"design": {**CHUTE, "stages": [{**CHUTE["stages"][0], "tanks": ["tank1"]}]}}),
         ("analyse", {"design": CHUTE}),
         ("build", {"design": CHUTE, "name": "Orbiter"}),
-        ("write_script", {"program": PROGRAM}),
-        ("finish", {"summary": "Added the kOS computer."}),
+        ("finish", {"summary": "Three tanks were needed."}),
     ]
     session = agent.run("lko_chute", 1, catalogue, Scripted(plan), tmp_path / "out")
 
     first, second = session.transcript[:2]
-    assert first["result"]["ok"] is False and "carries no kOS computer" in first["result"]["problems"][0]
+    assert first["result"]["ok"] is False and "stage1 delivers" in first["result"]["problems"][0]
     assert second["result"]["ok"] is True
     assert session.finished and (tmp_path / "out" / "Orbiter.craft").is_file()
 
@@ -133,14 +144,14 @@ def test_a_wrongly_called_tool_is_answered_with_the_error(catalogue: parts.Catal
     assert json.loads(client.requests[1][-1]["content"]) == wrong
 
 
-def test_a_model_that_stops_after_the_script_is_taken_at_its_word(catalogue: parts.Catalogue, tmp_path: Path) -> None:
+def test_a_model_that_stops_after_the_build_is_taken_at_its_word(catalogue: parts.Catalogue, tmp_path: Path) -> None:
     client = Scripted(plan_for(CHUTE)[:-1], text="The rocket is ready.")
     session = agent.run("lko_chute", 1, catalogue, client, tmp_path / "out")
 
     assert session.finished and not session.bench.done
-    assert session.built is not None and session.script == PROGRAM
-    assert session.turns == 7 and client.plan == []  # it answered in text instead of calling finish
-    assert session.nudges == 0 and len(client.requests) == 7  # so it was never asked to carry on
+    assert session.built is not None and session.bench.summary == ""
+    assert session.turns == 5 and client.plan == []  # it answered in text instead of calling finish
+    assert session.nudges == 0 and len(client.requests) == 5  # so it was never asked to carry on
 
 
 def test_a_model_that_stops_early_is_nudged_twice_then_given_up_on(catalogue: parts.Catalogue, tmp_path: Path) -> None:
@@ -186,8 +197,201 @@ def test_a_bad_request_costs_no_llm_call(catalogue: parts.Catalogue, tmp_path: P
     assert not (tmp_path / "out").exists()
 
 
-def test_without_kos_installed_no_llm_is_called(install: Install, tmp_path: Path) -> None:
+def test_a_design_needs_nothing_but_a_mission_a_crew_and_parts(install: Install, tmp_path: Path) -> None:
+    # No mod is required any more: the craft is flown over kRPC, not by a script on the craft.
     client = Scripted(plan_for(CHUTE))
-    with pytest.raises(agent.AgentError, match="kOS is not installed"):
-        agent.run("lko_chute", 1, parts.load(install(kos=False)), client, tmp_path / "out")
-    assert client.requests == []
+    session = agent.run("lko_chute", 1, parts.load(install()), client, tmp_path / "out")
+    assert session.finished and session.built is not None
+
+
+# ---- Flying -----------------------------------------------------------------------------------
+
+
+def test_a_flight_runs_the_tools_and_ends_with_the_vessel_safe() -> None:
+    game = FakeGame()
+    lines: list[str] = []
+    flown = agent.fly("lko_chute", 1, "Test Craft", STAGING, Scripted(FLIGHT), game.session, on_event=lines.append)
+
+    assert flown.vessel == "Test Craft" and flown.turns == 6
+    assert [entry["tool"] for entry in flown.transcript] == [name for name, _ in FLIGHT]
+    assert flown.ended == "orbit reached" and flown.unsecured == []
+    assert flown.transcript[-1]["result"] == {"ended": True, "reason": "orbit reached"}
+    assert game.slept == [3.0] and game.rec.staged == 1
+    # The game was paused for the LLM and ran only inside the wait and the stage.
+    assert game.rec.writes[:6] == [
+        ("paused", True), ("throttle", 1.0), ("paused", False), ("paused", True), ("paused", False), ("paused", True)]
+    assert lines[0].startswith("status: altitude 12345.6 m")
+    assert lines[-1] == "ended: orbit reached"
+    assert "the vessel is safe: engine off, SAS on, no time warp" in flown.report()
+    assert game.conn.closed
+
+
+def test_the_flying_llm_is_briefed_with_the_mission_the_staging_and_the_state() -> None:
+    game = FakeGame()
+    client = Scripted(FLIGHT)
+    agent.fly("lko_chute", 1, "Test Craft", STAGING, client, game.session)
+
+    assert "you fly the vessel now" in client.systems[0]
+    assert [tool["name"] for tool in client.tool_lists[0]] == [t["name"] for t in game.session.tools]
+    brief = client.requests[0][0]["content"]
+    assert "Orbit and return (parachute)" in brief and "a crew of 1" in brief
+    assert [p.name for p in __import__("craftwright.missions", fromlist=["preset"]).preset("lko_chute").phases] == [
+        "launch", "landing", "parachute"]
+    assert "  launch " in brief and "  parachute " in brief
+    assert "  1. ignites engine1\n  2. deploys chute" in brief
+    assert '"vessel": "Test Craft"' in brief and "Start by calling status." in brief
+    # The first tool result answers the LLM's own status call.
+    assert json.loads(client.requests[1][-1]["content"])["vessel"] == "Test Craft"
+
+
+def test_a_flight_only_flies_the_vessel_it_was_given() -> None:
+    game = FakeGame()
+    client = Scripted(FLIGHT)
+    flown = agent.fly("lko_chute", 1, "Some Other Craft", STAGING, client, game.session)
+
+    assert flown.ended == "the active vessel is 'Test Craft', not 'Some Other Craft'"
+    assert flown.turns == 0 and flown.transcript == [] and flown.unsecured is None
+    assert client.requests == [] and game.rec.writes == [] and game.conn.closed  # nothing was touched
+
+
+def test_a_flight_with_a_bad_request_touches_nothing() -> None:
+    game = FakeGame()
+    with pytest.raises(agent.AgentError, match="unknown mission"):
+        agent.fly("pluto", 1, "Test Craft", STAGING, Scripted(FLIGHT), game.session)
+    assert game.rec.writes == [] and game.session.connected is False  # nothing was connected to
+
+
+def test_a_vessel_lost_mid_flight_ends_it() -> None:
+    game = FakeGame()
+
+    class Switch(Scripted):
+        """Switches to another vessel between the first and second tool calls."""
+
+        def complete_tools(self, system, messages, tools, **kwargs):  # type: ignore[no-untyped-def]
+            if len(self.requests) == 1:
+                game.conn.space_center.active_vessel = FakeVessel(game.rec, "Other")
+            return super().complete_tools(system, messages, tools, **kwargs)
+
+    flown = agent.fly("lko_chute", 1, "Test Craft", STAGING, Switch(FLIGHT), game.session)
+    assert flown.ended == "the active vessel changed from 'Test Craft' to 'Other'; a flight only flies the vessel " \
+                          "it started with, 'Test Craft'"
+    assert flown.turns == 2 and flown.unsecured == ["'Test Craft' is no longer the active vessel, so its engine could "
+                                                    "not be switched off; whatever is active now was not touched"]
+
+
+def test_an_llm_that_cannot_be_reached_ends_the_flight_safely() -> None:
+    game = FakeGame()
+    flown = agent.fly("lko_chute", 1, "Test Craft", STAGING, Broken(), game.session)
+    assert flown.ended == "the LLM did not answer: connection refused" and flown.turns == 0
+    assert flown.unsecured is None  # the flight changed nothing, so there is nothing to undo
+    assert game.conn.closed
+    assert game.rec.writes == [("paused", True)]  # the game is left paused, as the flight left it
+
+
+def test_a_wrongly_called_tool_is_answered_with_the_error_and_the_flight_goes_on() -> None:
+    game = FakeGame()
+    client = Scripted([("set_throttle", {"value": 7}), *FLIGHT])
+    flown = agent.fly("lko_chute", 1, "Test Craft", STAGING, client, game.session)
+
+    assert flown.tool_errors == 1 and flown.ended == "orbit reached"
+    assert flown.transcript[0]["result"]["error"].startswith("set_throttle: $.value: 7 is above the maximum 1")
+    assert json.loads(client.requests[1][-1]["content"])["error"] == flown.transcript[0]["result"]["error"]
+
+
+def test_too_many_wrong_tool_calls_end_the_flight() -> None:
+    game = FakeGame()
+    flown = agent.fly("lko_chute", 1, "Test Craft", STAGING, Scripted([("nope", {})] * agent.MAX_TOOL_ERRORS),
+                      game.session)
+    assert flown.ended == f"the LLM called tools wrongly {agent.MAX_TOOL_ERRORS} times; giving up"
+    assert flown.unsecured is None and game.rec.writes == [("paused", True)]  # no tool ever ran
+
+
+def test_the_turn_limit_ends_the_flight() -> None:
+    game = FakeGame()
+    flown = agent.fly("lko_chute", 1, "Test Craft", STAGING, Scripted([("status", {})] * 4), game.session, max_turns=3)
+    assert flown.ended == "the flight reached its 3-turn limit" and flown.turns == 3
+    assert flown.unsecured is None  # it only read the vessel
+
+
+def test_a_model_that_stops_talking_is_nudged_then_the_flight_ends() -> None:
+    game = FakeGame()
+    client = Scripted([("status", {})], text="All done.")
+    flown = agent.fly("lko_chute", 1, "Test Craft", STAGING, client, game.session)
+    assert flown.ended == "the LLM stopped without ending the flight"
+    assert flown.turns == 1 + 1 + agent.MAX_NUDGES and flown.nudges == agent.MAX_NUDGES  # asked twice, then let go
+    assert flown.unsecured is None
+
+
+def test_stopping_a_flight_ends_it_at_once() -> None:
+    game = FakeGame()
+    cancel = threading.Event()
+
+    class Stopping(Scripted):
+        """The player stops the flight while the LLM is thinking."""
+
+        def complete_tools(self, system, messages, tools, **kwargs):  # type: ignore[no-untyped-def]
+            cancel.set()
+            return super().complete_tools(system, messages, tools, **kwargs)
+
+    flown = agent.fly("lko_chute", 1, "Test Craft", STAGING, Stopping(FLIGHT), game.session, cancel=cancel)
+    assert flown.ended == "the flight was stopped" and flown.turns == 0 and flown.transcript == []
+    assert flown.unsecured is None and game.rec.staged == 0  # no tool call was carried out
+
+
+def test_stopping_during_a_wait_ends_the_flight_without_waiting_it_out() -> None:
+    game = FakeGame()
+    cancel = threading.Event()
+
+    class Stopping(Scripted):
+        """The player stops the flight while the game is running."""
+
+        def complete_tools(self, system, messages, tools, **kwargs):  # type: ignore[no-untyped-def]
+            turn = super().complete_tools(system, messages, tools, **kwargs)
+            if len(self.requests) == 2:
+                game.cancel.set()  # the wait that follows returns at once
+                cancel.set()
+            return turn
+
+    flown = agent.fly("lko_chute", 1, "Test Craft", STAGING, Stopping(FLIGHT), game.session, cancel=cancel)
+    assert flown.ended == "the flight was stopped"
+    assert game.slept == [] and flown.unsecured is None  # it had only read the vessel
+
+
+def test_only_the_latest_turns_are_sent_back_to_the_llm() -> None:
+    game = FakeGame()
+    client = Scripted([("status", {})] * (agent.FLIGHT_CONTEXT_TURNS + 5))
+    agent.fly("lko_chute", 1, "Test Craft", STAGING, client, game.session,
+              max_turns=agent.FLIGHT_CONTEXT_TURNS + 5)
+
+    last = client.requests[-1]
+    assert len(last) == 1 + 2 * agent.FLIGHT_CONTEXT_TURNS  # the brief and the latest turns
+    assert last[0]["role"] == "user" and "Fly this mission." in last[0]["content"]
+    assert [m["role"] for m in last[1:]] == ["assistant", "tool"] * agent.FLIGHT_CONTEXT_TURNS
+    assert json.loads(last[2]["content"])["vessel"] == "Test Craft"  # every turn still carries the state
+
+
+def test_a_game_that_cannot_be_paused_ends_the_flight() -> None:
+    game = FakeGame()
+    game.rec.refuse = "the pause menu is not available here"
+    flown = agent.fly("lko_chute", 1, "Test Craft", STAGING, Scripted(FLIGHT), game.session)
+    assert flown.ended == "the game could not be paused: the game refused to change the game's pause state: " \
+                          "the pause menu is not available here"
+    assert flown.turns == 0 and flown.unsecured is None  # nothing was changed
+    assert game.rec.writes == []  # the game refused the pause, so the game is left running
+
+
+def test_the_session_is_closed_even_when_something_unexpected_breaks_the_loop() -> None:
+    game = FakeGame()
+
+    class Exploding(Scripted):
+        """A harness bug that raises right after the engine has been throttled up."""
+
+        def tool_results(self, turn, results):  # type: ignore[no-untyped-def]
+            raise RuntimeError("bug in the harness")
+
+    with pytest.raises(RuntimeError, match="bug in the harness"):
+        agent.fly("lko_chute", 1, "Test Craft", STAGING,
+                  Exploding([("set_throttle", {"value": 1}), ("status", {})]), game.session)
+    assert game.conn.closed and game.rec.writes[-4:] == [
+        ("engaged", False), ("throttle", 0.0), ("sas_mode", "stability_assist"), ("sas", True)]
+    assert flighttools.Session().connected is False

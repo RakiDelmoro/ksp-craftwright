@@ -47,7 +47,6 @@ _GIMBAL_MODULES = frozenset({"modulegimbal"})
 _FAIRING_MODULES = frozenset({"moduleproceduralfairing"})
 _LIFTING_MODULES = frozenset({"moduleliftingsurface"})
 _DOCKING_MODULES = frozenset({"moduledockingnode"})
-_KOS_MODULES = frozenset({"kosprocessor"})
 _LAUNCH_CLAMP_MODULES = frozenset({"launchclamp"})
 _LEG_MODULES = frozenset({
     "modulelandingleg", "modulelandinggear", "modulewheelbase", "modulewheelfriction",
@@ -267,7 +266,6 @@ class Part:
     solar_rate: float = 0.0  # EC/s
     antenna_range: float = 0.0  # m, 0 = unknown
     rcs_power: float = 0.0  # kN
-    kos_disk: int = 0  # bytes the kOS processor's local disk holds (its config's diskSpace); 0 = no processor
 
     # ---- roles, derived from the modules above -------------------------------------------------
     @property
@@ -325,10 +323,6 @@ class Part:
     @property
     def is_rcs(self) -> bool:
         return self.rcs_power > 0
-
-    @property
-    def is_kos(self) -> bool:
-        return any(m.lower() in _KOS_MODULES for m in self.modules)
 
     @property
     def is_fairing(self) -> bool:
@@ -403,7 +397,6 @@ class Part:
             "solar_rate": self.solar_rate,
             "antenna_range": self.antenna_range,
             "rcs_power": self.rcs_power,
-            "kos_disk": self.kos_disk,
         }
 
     @staticmethod
@@ -437,7 +430,6 @@ class Part:
             solar_rate=d["solar_rate"],
             antenna_range=d["antenna_range"],
             rcs_power=d["rcs_power"],
-            kos_disk=int(d.get("kos_disk", 0)),
         )
 
 
@@ -667,13 +659,6 @@ def _part(node: Node, unloc) -> Part:  # type: ignore[no-untyped-def]
             rcs_power = _float(m.get("thrusterPower"))
             break
 
-    # kOS's own default when a processor's config leaves diskSpace out (kOSProcessor.cs).
-    kos_disk = 0
-    for name, m in lowered.items():
-        if name in _KOS_MODULES:
-            kos_disk = _int(m.get("diskSpace"), 1024)
-            break
-
     return Part(
         name=node.get("name", ""),
         title=unloc(node.get("title", "")),
@@ -705,7 +690,6 @@ def _part(node: Node, unloc) -> Part:  # type: ignore[no-untyped-def]
         solar_rate=solar_rate,
         antenna_range=antenna_range,
         rcs_power=rcs_power,
-        kos_disk=kos_disk,
     )
 
 
