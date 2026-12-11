@@ -15,7 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-__all__ = ["Client", "LlmError", "Provider", "validate"]
+__all__ = ["Client", "LlmError", "Provider", "ToolCall", "ToolTurn", "validate"]
 
 _ENV_PROVIDER = "CRAFTWRIGHT_LLM_PROVIDER"
 _ENV_BASE_URL = "CRAFTWRIGHT_LLM_BASE_URL"
@@ -171,6 +171,24 @@ def _read_response(response: Any, url: str, timeout: float) -> tuple[int, str]:
         raise LlmError(f"reading the response from {url} failed: {exc}") from exc
 
 
+@dataclass(frozen=True, slots=True)
+class ToolCall:
+    """One tool the model asked for in a :class:`ToolTurn`."""
+
+    id: str  # the provider's id for this call; "" if the provider gave none
+    name: str
+    arguments: dict[str, Any]  # the parsed JSON object the model sent
+
+
+@dataclass(frozen=True, slots=True)
+class ToolTurn:
+    """One assistant turn that may contain tool calls instead of (or beside) text."""
+
+    text: str  # the assistant's text in this turn; "" when it sent none
+    calls: tuple[ToolCall, ...]  # empty when the model called no tool
+    message: dict[str, Any]  # the assistant message to append to `messages` verbatim, in this provider's own shape
+
+
 class Client:
     """Sends chat requests to one :class:`Provider` and returns the model's text or JSON."""
 
@@ -258,6 +276,86 @@ class Client:
             raise
         except Exception as exc:
             raise LlmError(f"the {self.provider.kind} request failed: {exc!r}") from exc
+
+    def complete_tools(
+        self,
+        system: str,
+        messages: Sequence[Mapping[str, Any]],
+        tools: Sequence[Mapping[str, Any]],
+        *,
+        max_tokens: int = 4096,
+        temperature: float = 0.2,
+    ) -> ToolTurn:
+        """Return one assistant turn, which may hold text, tool calls, both or neither."""
+        try:
+            _check_inputs(system, messages)
+            wire_tools = [_wire_tool(tool, index, self.provider.kind) for index, tool in enumerate(tools)]
+            if self.provider.kind == "openai":
+                url = f"{self.provider.base_url.rstrip('/')}/chat/completions"
+                tuning = _OpenAiTuning()
+                while True:
+                    body = self._openai_body(
+                        system, messages, max_tokens, temperature, None, tuning
+                    )
+                    _add_tools(body, wire_tools, "auto")
+                    try:
+                        data = self._exchange(url, self._openai_headers(), body)
+                    except _HttpStatus as exc:
+                        if exc.status == 400 and _apply_openai_fallbacks(
+                            exc.body, tuning, has_schema=False
+                        ):
+                            continue
+                        raise LlmError(
+                            f"POST {url} failed with HTTP {exc.status}: {_snippet(exc.body)}"
+                        ) from exc
+                    break
+                return _openai_tool_turn(data, url)
+            url = self._anthropic_url()
+            body = self._anthropic_body(system, messages, max_tokens, temperature, None)
+            _add_tools(body, wire_tools, {"type": "auto"})
+            try:
+                data = self._exchange(url, self._anthropic_headers(), body)
+            except _HttpStatus as exc:
+                raise LlmError(
+                    f"POST {url} failed with HTTP {exc.status}: {_snippet(exc.body)}"
+                ) from exc
+            return _anthropic_tool_turn(data, url)
+        except LlmError:
+            raise
+        except Exception as exc:
+            raise LlmError(f"the {self.provider.kind} request failed: {exc!r}") from exc
+
+    def tool_results(self, turn: ToolTurn, results: Sequence[Any]) -> list[dict[str, Any]]:
+        """The messages that answer ``turn.calls``, one per call and in the same order, in this
+        provider's shape. ``results`` are JSON-serialisable values (usually dicts); each is sent
+        as JSON text. Works for a turn with zero calls (returns ``[]``)."""
+        try:
+            answers = list(results)
+            if len(answers) != len(turn.calls):
+                raise LlmError(
+                    f"got {len(answers)} tool results for {len(turn.calls)} tool calls"
+                )
+            encoded = [_dumps_result(result) for result in answers]
+        except LlmError:
+            raise
+        except Exception as exc:
+            raise LlmError(f"the tool results could not be built: {exc!r}") from exc
+        if self.provider.kind == "openai":
+            return [
+                {"role": "tool", "tool_call_id": call.id, "content": text}
+                for call, text in zip(turn.calls, encoded)
+            ]
+        if not turn.calls:
+            return []
+        return [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": call.id, "content": text}
+                    for call, text in zip(turn.calls, encoded)
+                ],
+            }
+        ]
 
     # -- transport ----------------------------------------------------------
 
@@ -350,9 +448,7 @@ class Client:
         tuning: _OpenAiTuning,
     ) -> str:
         url = f"{self.provider.base_url.rstrip('/')}/chat/completions"
-        headers = {"content-type": "application/json", "accept": "application/json"}
-        if self.provider.api_key:
-            headers["authorization"] = f"Bearer {self.provider.api_key}"
+        headers = self._openai_headers()
         while True:
             body = self._openai_body(
                 system, messages, max_tokens, temperature, schema, tuning
@@ -369,10 +465,16 @@ class Client:
                 ) from exc
             return _openai_text(data, url)
 
+    def _openai_headers(self) -> dict[str, str]:
+        headers = {"content-type": "application/json", "accept": "application/json"}
+        if self.provider.api_key:
+            headers["authorization"] = f"Bearer {self.provider.api_key}"
+        return headers
+
     def _openai_body(
         self,
         system: str,
-        messages: Sequence[Mapping[str, str]],
+        messages: Sequence[Mapping[str, Any]],
         max_tokens: int,
         temperature: float,
         schema: Mapping[str, Any] | None,
@@ -420,9 +522,28 @@ class Client:
         schema: Mapping[str, Any] | None,
     ) -> dict[str, Any]:
         url = self._anthropic_url()
+        body = self._anthropic_body(system, messages, max_tokens, temperature, schema)
+        try:
+            return self._exchange(url, self._anthropic_headers(), body)
+        except _HttpStatus as exc:
+            raise LlmError(
+                f"POST {url} failed with HTTP {exc.status}: {_snippet(exc.body)}"
+            ) from exc
+
+    def _anthropic_headers(self) -> dict[str, str]:
         headers = {"content-type": "application/json", "anthropic-version": _ANTHROPIC_VERSION}
         if self.provider.api_key:
             headers["x-api-key"] = self.provider.api_key
+        return headers
+
+    def _anthropic_body(
+        self,
+        system: str,
+        messages: Sequence[Mapping[str, Any]],
+        max_tokens: int,
+        temperature: float,
+        schema: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "model": self.provider.model,
             "max_tokens": max_tokens,
@@ -435,40 +556,213 @@ class Client:
                 {"name": "emit", "description": _EMIT_TOOL_DESCRIPTION, "input_schema": schema}
             ]
             body["tool_choice"] = {"type": "tool", "name": "emit"}
-        try:
-            return self._exchange(url, headers, body)
-        except _HttpStatus as exc:
-            raise LlmError(
-                f"POST {url} failed with HTTP {exc.status}: {_snippet(exc.body)}"
-            ) from exc
+        return body
 
 
-def _wire_messages(messages: Sequence[Mapping[str, str]], *, merge_roles: bool) -> list[dict[str, str]]:
-    """Copy the messages onto the wire with exactly ``role`` and ``content``.
+def _wire_messages(messages: Sequence[Mapping[str, Any]], *, merge_roles: bool) -> list[dict[str, Any]]:
+    """Copy the messages onto the wire, keeping any extra keys (tool calls, blocks) verbatim.
 
-    ``merge_roles`` joins consecutive same-role turns, which the Anthropic API rejects.
+    ``merge_roles`` joins consecutive same-role turns, which the Anthropic API rejects: string
+    contents are joined with a blank line and block lists are concatenated, so neither the
+    assistant turn nor its tool results are altered.
     """
-    wire: list[dict[str, str]] = []
+    wire: list[dict[str, Any]] = []
     for message in messages:
-        turn = {"role": str(message["role"]), "content": str(message["content"])}
-        if merge_roles and wire and wire[-1]["role"] == turn["role"]:
-            wire[-1]["content"] += "\n\n" + turn["content"]
-        else:
-            wire.append(turn)
+        turn = _plain(dict(message))
+        previous = wire[-1] if wire else None
+        if merge_roles and previous is not None and previous["role"] == turn["role"]:
+            before, after = previous.get("content"), turn.get("content")
+            if isinstance(before, str) and isinstance(after, str):
+                previous["content"] = before + "\n\n" + after
+                continue
+            if isinstance(before, list) and isinstance(after, list):
+                previous["content"] = [*before, *after]
+                continue
+        wire.append(turn)
     return wire
 
 
-def _check_inputs(system: str, messages: Sequence[Mapping[str, str]]) -> None:
+_ROLES = ("user", "assistant", "tool")
+
+
+def _check_inputs(system: str, messages: Sequence[Mapping[str, Any]]) -> None:
     if not isinstance(system, str):
         raise LlmError(f"the system prompt must be a string, got {type(system).__name__}")
     for index, message in enumerate(messages):
         if not isinstance(message, Mapping):
             raise LlmError(f"messages[{index}] must be a mapping with 'role' and 'content'")
         role = message.get("role")
-        if role not in ("user", "assistant"):
-            raise LlmError(f"messages[{index}].role must be 'user' or 'assistant', got {role!r}")
-        if not isinstance(message.get("content"), str):
-            raise LlmError(f"messages[{index}].content must be a string")
+        if role not in _ROLES:
+            raise LlmError(
+                f"messages[{index}].role must be 'user', 'assistant' or 'tool', got {role!r}"
+            )
+        content = message.get("content")
+        if isinstance(content, str):
+            continue
+        if isinstance(content, list) and all(isinstance(block, Mapping) for block in content):
+            continue
+        # An OpenAI assistant turn that only calls tools carries ``content: null``.
+        if content is None and role == "assistant" and "tool_calls" in message:
+            continue
+        raise LlmError(f"messages[{index}].content must be a string or a list of content blocks")
+
+
+def _wire_tool(tool: Mapping[str, Any], index: int, kind: str) -> dict[str, Any]:
+    """Map one provider-neutral tool onto the provider's own tool shape."""
+    if not isinstance(tool, Mapping):
+        raise LlmError(f"tools[{index}] must be a mapping with 'name', 'description' and 'parameters'")
+    name = tool.get("name")
+    if not isinstance(name, str) or not name:
+        raise LlmError(f"tools[{index}].name must be a non-empty string")
+    description = tool.get("description", "")
+    if not isinstance(description, str):
+        raise LlmError(f"tools[{index}].description must be a string")
+    parameters = tool.get("parameters")
+    if not isinstance(parameters, Mapping):
+        raise LlmError(f"tools[{index}].parameters must be a JSON Schema object")
+    schema = _plain(parameters)
+    if kind == "openai":
+        return {
+            "type": "function",
+            "function": {"name": name, "description": description, "parameters": schema},
+        }
+    return {"name": name, "description": description, "input_schema": schema}
+
+
+def _add_tools(body: dict[str, Any], tools: list[dict[str, Any]], tool_choice: Any) -> None:
+    if tools:
+        body["tools"] = tools
+        body["tool_choice"] = tool_choice
+
+
+def _quote_raw(value: Any) -> str:
+    """The model's raw arguments as text for an error message."""
+    if isinstance(value, str):
+        return _snippet(value) or repr(value)
+    try:
+        return _snippet(json.dumps(value, ensure_ascii=False, default=str)) or repr(value)
+    except (TypeError, ValueError):
+        return _snippet(repr(value))
+
+
+def _tool_arguments(raw: Any, name: str, url: str) -> dict[str, Any]:
+    """The parsed JSON object a tool call carries; anything else is an :class:`LlmError`."""
+    if isinstance(raw, Mapping):
+        return _plain(dict(raw))
+    if not isinstance(raw, str):
+        raise LlmError(
+            f"the arguments for tool {name!r} from {url} are not a JSON object; "
+            f"the model sent: {_quote_raw(raw)}"
+        )
+    try:
+        value = json.loads(raw)
+    except ValueError as exc:
+        raise LlmError(
+            f"the arguments for tool {name!r} from {url} are not valid JSON ({exc}); "
+            f"the model sent: {_quote_raw(raw)}"
+        ) from exc
+    if not isinstance(value, dict):
+        raise LlmError(
+            f"the arguments for tool {name!r} from {url} are not a JSON object; "
+            f"the model sent: {_quote_raw(raw)}"
+        )
+    return value
+
+
+def _call_id(value: Any) -> str:
+    return "" if value is None else str(value)
+
+
+def _openai_tool_turn(data: Mapping[str, Any], url: str) -> ToolTurn:
+    try:
+        message = data["choices"][0]["message"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise LlmError(
+            f"the response from {url} has no choices[0].message ({exc}); "
+            f"server said: {_snippet(json.dumps(data))}"
+        ) from exc
+    if not isinstance(message, Mapping):
+        raise LlmError(
+            f"the response from {url} has no choices[0].message object; "
+            f"server said: {_snippet(json.dumps(data))}"
+        )
+    wire = _plain(dict(message))
+    wire["role"] = "assistant"
+    text = _content_text(wire.get("content"))
+    raw_calls = wire.get("tool_calls")
+    if raw_calls is not None and not isinstance(raw_calls, list):
+        raise LlmError(
+            f"the response from {url} has a tool_calls field that is not a list; "
+            f"server said: {_snippet(json.dumps(data))}"
+        )
+    calls: list[ToolCall] = []
+    for entry in raw_calls or []:
+        if not isinstance(entry, Mapping):
+            raise LlmError(
+                f"the response from {url} has a tool call that is not an object; "
+                f"server said: {_snippet(json.dumps(data))}"
+            )
+        function = entry.get("function")
+        if not isinstance(function, Mapping):
+            raise LlmError(
+                f"the response from {url} has a tool call without a function object; "
+                f"server said: {_snippet(json.dumps(data))}"
+            )
+        name = function.get("name")
+        if not isinstance(name, str) or not name:
+            raise LlmError(
+                f"the response from {url} has a tool call without a function name; "
+                f"server said: {_snippet(json.dumps(data))}"
+            )
+        calls.append(
+            ToolCall(
+                id=_call_id(entry.get("id")),
+                name=name,
+                arguments=_tool_arguments(function.get("arguments", ""), name, url),
+            )
+        )
+    return ToolTurn(text=text, calls=tuple(calls), message=wire)
+
+
+def _anthropic_tool_turn(data: Mapping[str, Any], url: str) -> ToolTurn:
+    blocks = _anthropic_blocks(data, url)
+    parts: list[str] = []
+    calls: list[ToolCall] = []
+    for block in blocks:
+        if not isinstance(block, Mapping):
+            continue
+        kind = block.get("type")
+        if kind == "text":
+            if isinstance(block.get("text"), str):
+                parts.append(block["text"])
+        elif kind == "tool_use":
+            name = block.get("name")
+            if not isinstance(name, str) or not name:
+                raise LlmError(
+                    f"the response from {url} has a tool_use block without a name; "
+                    f"server said: {_snippet(json.dumps(data))}"
+                )
+            raw = block.get("input")
+            if not isinstance(raw, Mapping):
+                raise LlmError(
+                    f"the arguments for tool {name!r} from {url} are not a JSON object; "
+                    f"the model sent: {_quote_raw(raw)}"
+                )
+            calls.append(
+                ToolCall(id=_call_id(block.get("id")), name=name, arguments=_plain(dict(raw)))
+            )
+    return ToolTurn(
+        text="".join(parts),
+        calls=tuple(calls),
+        message={"role": "assistant", "content": _plain(blocks)},
+    )
+
+
+def _dumps_result(result: Any) -> str:
+    try:
+        return json.dumps(_plain(result), ensure_ascii=False, default=str)
+    except (TypeError, ValueError) as exc:
+        raise LlmError(f"a tool result could not be encoded as JSON: {exc}") from exc
 
 
 def _apply_openai_fallbacks(body: str, tuning: _OpenAiTuning, *, has_schema: bool) -> bool:

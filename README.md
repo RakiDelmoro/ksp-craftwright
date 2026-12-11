@@ -3,9 +3,10 @@ Turn a plain-language aircraft request into a valid KSP .craft file and a kOS fl
 
 Turn a mission into a KSP `.craft` file and a kOS flight script, then launch it.
 
-Pick a mission preset and a crew count. The program designs the rocket, has an LLM write its kOS
-flight script, checks both statically, and (with kRPC running in the game) puts the craft on the
-pad.
+Pick a mission preset and a crew count. An LLM designs the rocket through the tools this program
+gives it: it looks parts up, chooses every part, checks the delta-v and thrust, and writes the
+kOS flight script. The program does the arithmetic, places the parts, writes both files and
+checks them. With kRPC running in the game, Launch puts the craft on the pad and kOS flies it.
 
 The program does not simulate flights. It outputs a valid craft file and a valid script; whether
 the rocket flies and completes the mission is for you to see in the game.
@@ -18,7 +19,7 @@ the rocket flies and completes the mission is for you to see in the game.
 | [kOS 1.6.0.1](https://github.com/KSP-KOS/KOS/releases/download/1.6.0.1/KOS-1.6.0.1.zip) | Runs the flight script. Stock KSP has no scripting. Unzip into the KSP folder. |
 | [kRPC 0.8.0](https://github.com/krpc/krpc/releases/download/v0.8.0/krpc-0.8.0.zip) | Lets the Launch button put the craft on the pad. Unzip into the KSP folder. |
 | Python 3.11+ | The program itself. |
-| An LLM | Any OpenAI-compatible endpoint (OpenAI, Ollama, LM Studio, vLLM, OpenRouter, Groq, DeepSeek) or Anthropic. |
+| An LLM | Any OpenAI-compatible endpoint (OpenAI, Ollama, LM Studio, vLLM, OpenRouter, Groq, DeepSeek) or Anthropic. The model must support tool calling. |
 
 ## Set up
 
@@ -43,6 +44,9 @@ robocopy "$Ksp\GameData" "$Dst\ksp-data\GameData" *.cfg /S /XD PluginData /NFL /
 Copy-Item "$Ksp\KSP.log" "$Dst\ksp-data"
 ```
 
+The craft must carry a kOS computer, so `ksp-data/GameData/kOS` has to be there. If kOS was
+installed after the last copy, copy that folder and the new `KSP.log` again.
+
 `KSP.log` decides which parts are loadable: the 64 parts under `Squad/zDeprecated` are never
 compiled, and a craft that names one loads with a hole in it.
 
@@ -63,18 +67,18 @@ craftwright serve                # the web page on http://127.0.0.1:8765/
 
 The page has three actions:
 
-1. **Generate craft and script**: writes `out/<mission>_crew<n>.craft` and `.ks`.
+1. **Generate craft and script**: the LLM designs the craft. The log shows every tool call it
+   makes. It writes `out/<name>.craft` and `out/<name>.ks`.
 2. **Install files**: copies the craft into `<KSP>/saves/<save>/Ships/VAB` and the script into
-   `<KSP>/Ships/Script/boot`.
+   `<KSP>/Ships/Script/boot`. The save must be the one loaded in the game.
 3. **Launch**: calls kRPC's `launch_vessel_from_vab`. Needs the kRPC server started in the game
-   and “Simulate in Background” on.
+   and “Simulate in Background” on. A vessel already on the pad is never recovered away.
 
 Without a browser:
 
 ```bash
 craftwright missions                       # the presets and their delta-v budgets
-craftwright design mun_landing --crew 1    # craft only
-craftwright script mun_landing --crew 1    # craft and flight script
+craftwright design mun_landing --crew 1    # the LLM designs; writes the craft and its flight script
 craftwright check out/mun_landing_crew1.craft
 ```
 
@@ -85,7 +89,7 @@ craftwright check out/mun_landing_crew1.craft
 | `hop` | Suborbital hop | 1,940 m/s |
 | `lko` | Low Kerbin orbit | 3,760 m/s |
 | `lko_chute` | Orbit and return (parachute) | 3,870 m/s |
-| `lko_propulsive` | Orbit and land on engines | 4,420 m/s |
+| `lko_propulsive` | Orbit and land (propulsive) | 4,420 m/s |
 | `mun_flyby` | Mun flyby | 5,190 m/s |
 | `mun_orbit` | Mun orbit | 5,040 m/s |
 | `mun_landing` | Mun landing and return | 6,910 m/s |
@@ -94,31 +98,36 @@ craftwright check out/mun_landing_crew1.craft
 Each budget is computed from the stock system's constants (Hohmann transfers, the rocket
 equation, a 10% margin), not typed in.
 
-## How a design is built
+## How a design is made
 
 1. **Catalogue** (`parts.py`): the parts your game compiles, with their attach nodes, mass,
    thrust, Isp, resources and attach rules.
 2. **Mission** (`missions.py`): the flight phases, each with a delta-v, an Isp regime and a
-   thrust-to-weight requirement, grouped into stages.
-3. **Designer** (`designer.py`): for each stage, the lightest engine and tank stack that meets its
-   delta-v and every phase's thrust-to-weight ratio, under the mass above it. A stage is one
-   diameter all the way down; stages widen towards the bottom through adapters.
-4. **Craft** (`craft.py`): positions every part from its nodes, numbers the stages, writes the
+   thrust-to-weight requirement, and what the craft has to carry.
+3. **Agent** (`agent.py`): the loop. It sends the mission and the tools to the LLM, runs each
+   tool call, sends the result back, and repeats until the LLM calls `finish`.
+4. **Design tools** (`designtools.py`): `list_parts`, `part_info`, `mission_phases`, `analyse`,
+   `build`, `kos_reference`, `write_script`, `finish`. The LLM chooses every part; the tools
+   work out the mass, delta-v and thrust-to-weight, join the parts node to node, number the
+   stages, write the file and check it. A stage is one diameter all the way down; stages widen
+   towards the bottom through adapters the tools insert.
+5. **Craft** (`craft.py`): positions every part from its nodes, numbers the stages, writes the
    file, reads it back and checks it.
-5. **Flight script** (`flight.py`): the LLM writes the kOS program from the mission brief and the
-   craft's stages. `kossyntax.py` checks it; one repair attempt is made if it does not pass.
+6. **Flight script**: the LLM writes the kOS program from the reference in `kossyntax.py` and
+   the staging table `build` returns. `kossyntax.py` checks it; it also has to fit the disk of
+   the craft's kOS computer.
 
 ## What is checked, and what is not
 
 Checked statically: every part exists, attach rules hold on both sides, the attachment triple
 (`link`, the child's `attN`/`srfN`, the parent's `attN`) agrees, node positions meet to within a
-millimetre, staging is consistent, the file re-reads; and the script's syntax, names and safety
-lint.
+millimetre, staging is consistent, the file re-reads; the craft carries exactly one kOS computer
+and it is not on a jettisoned stage; and the script's syntax, names, safety lint and size.
 
 Not checked, because it needs the game: a surface-attached part sits on an estimated contact
 radius (within 3 cm for most parts on a cylinder); leg length is not modelled, so check that a
-lander stands on its legs in the VAB; and whether a `PART` block with no module state launches
-has not been tested.
+lander stands on its legs in the VAB; whether a `PART` block with no module state launches has
+not been tested; and nothing about the flight itself.
 
 ## Development
 
@@ -127,4 +136,6 @@ pip install -e '.[dev]'
 pytest
 ```
 
-The tests that read `ksp-data/` are skipped when it is absent.
+The tests run against a synthetic install written as real part configs (`tests/conftest.py`) and
+a scripted LLM, so they need neither a game folder nor a network. The tests that read a copied
+`ksp-data/` are skipped when it is absent.

@@ -5,9 +5,9 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ksp-craftwright"
 version = "0.1.0"
-description = "Turn a plain-language mission into a KSP .craft file and a kOS flight script, and launch it."
+description = "Let an LLM design a KSP .craft file and a kOS flight script for a mission preset, and launch it."
 requires-python = ">=3.11"
-# The designer, writer, validators and web UI use only the standard library.
+# The agent, design tools, craft writer, validators and web UI use only the standard library.
 dependencies = []
 
 [project.optional-dependencies]

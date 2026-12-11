@@ -74,8 +74,9 @@ def test_every_preset_is_well_formed() -> None:
         assert mission.phases, mission.id
         names = [p.name for p in mission.phases]
         assert len(names) == len(set(names)), mission.id
-        grouped = [n for g in mission.groups for n in g]
-        assert sorted(grouped) == sorted(names), mission.id  # every phase belongs to exactly one stage
+        assert mission.needs <= {"heat_shield", "parachute", "legs", "solar", "antenna"}
+        assert mission.landing in ("none", "parachute", "propulsive")
+        assert (mission.target is None) == ("Mun" not in mission.title and "Minmus" not in mission.title)
         for p in mission.phases:
             assert p.body in m.BODIES, (mission.id, p.name)
             assert p.kind in ("launch", "hop", "burn", "landing", "ascent", "aerobrake", "parachute")
@@ -93,21 +94,21 @@ def test_preset_order_and_lookup() -> None:
         m.preset("mars")
 
 
-def test_propulsive_landing_is_its_own_stage() -> None:
-    """A stage that lands on engines cannot also be the one that reaches orbit."""
+def test_propulsive_landing_demands_an_engine_that_can_throttle() -> None:
     mission = m.preset("lko_propulsive")
-    assert mission.groups == (("landing",), ("launch",))
+    assert [p.name for p in mission.phases] == ["launch", "landing"]
+    assert "legs" in mission.needs
     landing = mission.phase("landing")
     assert landing.min_twr >= 2 and landing.isp == "sl" and landing.body == "Kerbin"
 
 
-def test_brief_lists_every_phase_in_order() -> None:
+def test_a_mission_with_a_target_names_it_in_its_phases() -> None:
     mission = m.preset("mun_landing")
-    text = mission.brief()
-    sequence = text[text.index("Flight sequence, in order:"):]
-    positions = [sequence.index(p.name) for p in mission.phases]
-    assert positions == sorted(positions)
-    assert "TWR >= 2 on Mun" in text
+    assert mission.target == "Mun"
+    assert [p.body for p in mission.phases] == ["Kerbin", "Kerbin", "Mun", "Mun", "Mun", "Mun", "Kerbin"]
+    assert mission.phase("landing").twr_body == "Mun"
+    with pytest.raises(KeyError):
+        mission.phase("nonsense")
 
 
 def test_hohmann_is_cheaper_from_the_high_orbit() -> None:

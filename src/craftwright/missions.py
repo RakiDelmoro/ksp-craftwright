@@ -83,10 +83,6 @@ class Phase:
     twr_body: str  # whose surface gravity that thrust-to-weight ratio is measured against
     note: str  # what the flight script does here
 
-    @property
-    def in_atmosphere(self) -> bool:
-        return self.isp == "sl"
-
 
 @dataclass(frozen=True, slots=True)
 class Mission:
@@ -95,12 +91,9 @@ class Mission:
     summary: str
     home: str
     phases: tuple[Phase, ...]  # flight order
-    groups: tuple[tuple[str, ...], ...]  # which phases share a stage, top stage first
     needs: frozenset[str]  # heat_shield | parachute | legs | solar | antenna
     landing: str  # none | parachute | propulsive
-    parking_orbit: float  # m, altitude of the home orbit
     target: str | None  # body visited, if any
-    target_orbit: float  # m, altitude of the orbit around it
     crew_options: tuple[int, ...]
 
     @property
@@ -112,14 +105,6 @@ class Mission:
             if p.name == name:
                 return p
         raise KeyError(name)
-
-    def brief(self) -> str:
-        """The mission as text for whoever writes the flight script."""
-        lines = [f"Mission: {self.title}", self.summary, "", "Flight sequence, in order:"]
-        for p in self.phases:
-            need = f", needs TWR >= {p.min_twr:g} on {p.twr_body}" if p.min_twr else ""
-            lines.append(f"  {p.name:<12} on {p.body:<7} delta-v {p.delta_v:>6.0f} m/s{need}: {p.note}")
-        return "\n".join(lines)
 
 
 # ---- The arithmetic ---------------------------------------------------------------------------
@@ -274,23 +259,19 @@ def _m_mission(mid: str, title: str, summary: str, target: str, orbit: float, *,
     home, body = BODIES["Kerbin"], BODIES[target]
     _, v_inf = transfer_delta_v(home, LKO, body)
     phases = [_launch(LKO), _transfer(body, LKO)]
-    upper = ["transfer"]
     if not land and back:  # flyby: no capture, straight back
         phases.append(_return(body, orbit, False))
         phases.append(_chute())
-        upper += ["return", "parachute"]
         needs = {"heat_shield", "parachute", "solar", "antenna"}
     elif land and back:
         phases += [_capture(body, orbit, v_inf), _landing(body, orbit, True), _ascent(body, orbit),
                    _return(body, orbit, False), _chute()]
-        upper += ["capture", "landing", "ascent", "return", "parachute"]
         needs = {"heat_shield", "parachute", "legs", "solar", "antenna"}
     else:
         phases.append(_capture(body, orbit, v_inf))
-        upper += ["capture"]
         needs = {"solar", "antenna"}
-    return Mission(mid, title, summary, "Kerbin", tuple(phases), (tuple(upper), ("launch",)), frozenset(needs),
-                   "parachute" if back else "none", LKO, target, orbit, (0, 1, 3))
+    return Mission(mid, title, summary, "Kerbin", tuple(phases), frozenset(needs),
+                   "parachute" if back else "none", target, (0, 1, 3))
 
 
 def _build() -> dict[str, Mission]:
@@ -300,26 +281,24 @@ def _build() -> dict[str, Mission]:
     out["hop"] = Mission(
         "hop", "Suborbital hop",
         "Straight up and down: above 70 km, then back under parachutes.",
-        "Kerbin", (_hop(80_000), _chute()), (("hop", "parachute"),), frozenset({"parachute"}), "parachute",
-        0.0, None, 0.0, (0, 1, 3))
+        "Kerbin", (_hop(80_000), _chute()), frozenset({"parachute"}), "parachute", None, (0, 1, 3))
 
     out["lko"] = Mission(
         "lko", "Low Kerbin orbit",
         "Reach a circular orbit at 80 km and stay there.",
-        "Kerbin", (_launch(LKO),), (("launch",),), frozenset({"solar", "antenna"}), "none",
-        LKO, None, 0.0, (0, 1, 3))
+        "Kerbin", (_launch(LKO),), frozenset({"solar", "antenna"}), "none", None, (0, 1, 3))
 
     out["lko_chute"] = Mission(
         "lko_chute", "Orbit and return (parachute)",
         "Reach orbit, deorbit, re-enter behind a heat shield and land under parachutes.",
-        "Kerbin", (_launch(LKO), _landing(home, LKO, False), _chute()), (("launch", "landing", "parachute"),),
-        frozenset({"heat_shield", "parachute", "solar", "antenna"}), "parachute", LKO, None, 0.0, (0, 1, 3))
+        "Kerbin", (_launch(LKO), _landing(home, LKO, False), _chute()),
+        frozenset({"heat_shield", "parachute", "solar", "antenna"}), "parachute", None, (0, 1, 3))
 
     out["lko_propulsive"] = Mission(
         "lko_propulsive", "Orbit and land (propulsive)",
         "Reach orbit, deorbit, re-enter behind a heat shield and land the upper stage on its engine, on legs.",
-        "Kerbin", (_launch(LKO), _landing(home, LKO, True)), (("landing",), ("launch",)),
-        frozenset({"heat_shield", "legs", "solar", "antenna"}), "propulsive", LKO, None, 0.0, (0, 1, 3))
+        "Kerbin", (_launch(LKO), _landing(home, LKO, True)),
+        frozenset({"heat_shield", "legs", "solar", "antenna"}), "propulsive", None, (0, 1, 3))
 
     out["mun_flyby"] = _m_mission(
         "mun_flyby", "Mun flyby",

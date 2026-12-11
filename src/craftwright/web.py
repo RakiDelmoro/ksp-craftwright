@@ -1,14 +1,15 @@
-"""The local web app: pick a mission, design the craft, write the script, launch.
+"""The local web app: pick a mission, the LLM designs the craft and its flight script, launch it.
 
 Served by :func:`serve` on ``127.0.0.1`` only. It is a browser page because a native window would
 need a display; the page calls the same Python the CLI does.
 
 What each action does:
 
-* **Generate** builds the craft with the designer and asks the LLM for the flight script. The
-  craft is written to ``out/<name>.craft`` and the script to ``out/<name>.ks``.
-* **Install** copies the craft into the save's ``Ships/VAB`` and the script into
-  ``<KSP>/Ships/Script/boot/``. This needs a KSP folder on this machine.
+* **Generate** lets the LLM design the craft with the design tools (:mod:`craftwright.agent`). The
+  run takes minutes, so it happens in a background thread and the page polls ``/api/job`` for what
+  the LLM is doing. The craft is written to ``out/<name>.craft`` and the script to ``out/<name>.ks``.
+* **Install** copies those two files into the save's ``Ships/VAB`` and kOS's ``Ships/Script/boot``.
+  This needs a KSP folder on this machine.
 * **Launch** connects to the running game over kRPC and calls ``launch_vessel_from_vab``.
 
 ``krpc`` is imported only when launching, so the rest of the app works without it.
@@ -20,15 +21,14 @@ import json
 import shutil
 import threading
 import webbrowser
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from . import craft as craftmod
-from . import designer, flight, missions, parts
+from . import agent, missions, parts
 from .llm import Client, LlmError, Provider
 
 __all__ = ["Paths", "App", "serve"]
@@ -63,6 +63,7 @@ PAGE = """<!doctype html>
   table { border-collapse: collapse; width: 100%; font-size: 13px; }
   th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); }
   td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  ol { margin: 0; padding-left: 20px; font-size: 13px; }
   .status { font-size: 13px; min-height: 1.5em; }
   .status[data-kind="error"] { color: #c0392b; }
   .status[data-kind="ok"] { color: #1e8449; }
@@ -73,7 +74,8 @@ PAGE = """<!doctype html>
 <main>
   <header>
     <h1>ksp-craftwright</h1>
-    <p>Pick a mission. The program designs the rocket, has the LLM write its kOS flight script, and launches it.</p>
+    <p>Pick a mission. An LLM designs the rocket with the tools this program gives it, the program writes the
+      craft file and the kOS flight script, and Launch puts the craft on the pad.</p>
   </header>
 
   <section>
@@ -91,13 +93,17 @@ PAGE = """<!doctype html>
       <p class="hint" id="summary"></p>
     </form>
     <div class="status" id="genStatus" role="status"></div>
+    <pre id="log" hidden></pre>
   </section>
 
   <section id="result" hidden>
     <h2>Design</h2>
+    <p id="design"></p>
+    <p class="hint" id="notes" hidden></p>
     <table id="stages"><thead><tr><th>Stage</th><th>Phases</th><th>Engine</th><th class="num">Tanks</th>
       <th class="num">Δv m/s</th><th class="num">Needed</th><th class="num">TWR</th><th class="num">Wet t</th></tr></thead><tbody></tbody></table>
-    <pre id="brief"></pre>
+    <h2>Staging</h2>
+    <ol id="staging"></ol>
     <h2>Flight script</h2>
     <pre id="script"></pre>
     <div class="status" id="scriptStatus"></div>
@@ -116,8 +122,9 @@ PAGE = """<!doctype html>
         <button id="install" type="button" class="ghost">Install files</button>
         <button id="fly" type="submit">Launch</button>
       </div>
-      <p class="hint">Install copies the craft into the save's Ships\\VAB and the script into kOS's boot folder.
-        Launch needs kRPC running in the game with “Simulate in Background” on.</p>
+      <p class="hint">Install copies the craft into the save's Ships\\VAB and the script into kOS's boot folder; the save
+        must be the one loaded in the game. Launch needs the kRPC server started in the game and
+        “Simulate in Background” on.</p>
     </form>
     <div class="status" id="gameStatus" role="status"></div>
   </section>
@@ -133,15 +140,6 @@ async function api(path, body) {
   return data;
 }
 
-async function loadMissions() {
-  const { missions, defaults } = await api("/api/missions");
-  for (const m of missions) $("mission").add(new Option(m.title, m.id));
-  $("mission").value = defaults.mission;
-  $("ksp").value = defaults.ksp || "";
-  $("save").value = defaults.save || "default";
-  syncMission(missions);
-}
-
 function syncMission(missions) {
   const m = missions.find((x) => x.id === $("mission").value);
   if (!m) return;
@@ -152,28 +150,74 @@ function syncMission(missions) {
   if (keep !== "" && m.crew.includes(Number(keep))) crew.value = keep;
 }
 
+function cell(text, cls) {
+  const td = document.createElement("td");
+  td.textContent = text;
+  if (cls) td.className = cls;
+  return td;
+}
+
+function showResult(d) {
+  $("result").hidden = false;
+  $("design").textContent = `${d.name}: ${d.parts} parts, ${d.mass.toFixed(1)} t, ${d.delta_v} m/s against ` +
+    `${d.required} m/s needed, flown by the kOS computer ${d.kos.part}. ${d.summary}`;
+  $("notes").hidden = d.notes.length === 0;
+  $("notes").textContent = d.notes.join(" | ");
+  $("stages").tBodies[0].replaceChildren(...d.stages.map((s) => {
+    const tr = document.createElement("tr");
+    tr.append(cell("Stage " + s.stage), cell(s.phases.join(", ")), cell(s.engine), cell(s.tanks, "num"),
+      cell(Math.round(s.delta_v), "num"), cell(Math.round(s.required), "num"),
+      cell(s.twr === null ? "–" : s.twr.toFixed(2), "num"), cell(s.wet_mass.toFixed(1), "num"));
+    return tr;
+  }));
+  $("staging").replaceChildren(...d.staging.map((p) => {
+    const li = document.createElement("li");
+    const what = [...p.ignites_engines.map((e) => "ignites " + e), ...p.decouples.map((e) => "decouples " + e),
+      ...p.deploys_parachutes.map((e) => "deploys " + e)];
+    li.textContent = what.join(", ") || "nothing";
+    return li;
+  }));
+  $("script").textContent = d.script;
+  say($("scriptStatus"), d.script_warnings.length ? d.script_warnings.join(" | ") : "Script passed the checker with no warnings.",
+    d.script_warnings.length ? "" : "ok");
+  say($("genStatus"), `Wrote ${d.craft_path} and ${d.script_path} after ${d.turns} turns and ${d.tool_calls} tool calls.`, "ok");
+}
+
+let shown = 0;
+async function poll() {
+  try {
+    const job = await api("/api/job");
+    if (job.events.length > shown) {
+      $("log").hidden = false;
+      for (; shown < job.events.length; shown++) $("log").textContent += job.events[shown] + "\\n";
+      $("log").scrollTop = $("log").scrollHeight;
+    }
+    if (job.state === "running") { setTimeout(poll, 1000); return; }
+    $("go").disabled = false;
+    if (job.state === "failed") say($("genStatus"), job.error, "error");
+    else if (job.state === "done") showResult(job.result);
+  } catch (err) {
+    $("go").disabled = false;
+    say($("genStatus"), err.message, "error");
+  }
+}
+
 $("mission").addEventListener("change", () => syncMission(window.missions || []));
 
 $("gen").addEventListener("submit", async (event) => {
   event.preventDefault();
-  say($("genStatus"), "Designing the craft and writing the flight script…");
   $("go").disabled = true;
+  $("result").hidden = true;  // the design on screen belongs to the last run
+  $("log").textContent = "";
+  $("log").hidden = true;
+  shown = 0;
+  say($("genStatus"), "The LLM is designing the craft…");
   try {
-    const data = await api("/api/generate", { mission: $("mission").value, crew: Number($("crew").value) });
-    $("result").hidden = false;
-    const rows = data.stages.map((s) => `<tr><td>${s.name}</td><td>${s.phases.join(", ")}</td><td>${s.engine}</td>
-      <td class="num">${s.tanks}</td><td class="num">${Math.round(s.delta_v)}</td><td class="num">${Math.round(s.required)}</td>
-      <td class="num">${s.twr.toFixed(2)}</td><td class="num">${s.wet_mass.toFixed(1)}</td></tr>`);
-    $("stages").tBodies[0].innerHTML = rows.join("");
-    $("brief").textContent = data.brief;
-    $("script").textContent = data.script;
-    const notes = [...data.warnings, ...data.script_warnings];
-    say($("scriptStatus"), notes.length ? notes.join(" | ") : "Script passed the checker with no warnings.", notes.length ? "" : "ok");
-    say($("genStatus"), `Wrote ${data.craft_path} and ${data.script_path} (${data.parts} parts, ${data.mass.toFixed(1)} t).`, "ok");
+    await api("/api/generate", { mission: $("mission").value, crew: Number($("crew").value) });
+    poll();
   } catch (err) {
-    say($("genStatus"), err.message, "error");
-  } finally {
     $("go").disabled = false;
+    say($("genStatus"), err.message, "error");
   }
 });
 
@@ -201,9 +245,21 @@ $("launch").addEventListener("submit", async (event) => {
   }
 });
 
-window.missions = [];
-loadMissions().then(() => api("/api/missions")).then((d) => { window.missions = d.missions; syncMission(d.missions); })
-  .catch((err) => say($("genStatus"), err.message, "error"));
+(async () => {
+  try {
+    const { missions, defaults } = await api("/api/missions");
+    window.missions = missions;
+    for (const m of missions) $("mission").add(new Option(m.title, m.id));
+    $("mission").value = defaults.mission;
+    $("ksp").value = defaults.ksp || "";
+    $("save").value = defaults.save || "default";
+    syncMission(missions);
+    const job = await api("/api/job");  // a design may already be running from before a reload
+    if (job.state === "running") { $("go").disabled = true; say($("genStatus"), "The LLM is designing the craft…"); poll(); }
+  } catch (err) {
+    say($("genStatus"), err.message, "error");
+  }
+})();
 </script>
 </body>
 </html>
@@ -221,8 +277,18 @@ class Paths:
         return Paths(self.ksp_data, self.out, Path(ksp) if ksp else self.ksp, save or self.save)
 
 
+@dataclass(slots=True)
+class _Job:
+    """One design run in progress, and what it produced."""
+
+    state: str = "running"  # running | done | failed
+    events: list[str] = field(default_factory=list)  # one line per thing the LLM said or did
+    error: str = ""
+    result: dict[str, Any] | None = None
+
+
 class App:
-    """What the page's three actions do. One instance per server."""
+    """What the page's actions do. One instance per server."""
 
     def __init__(self, paths: Paths, provider: Provider | None = None, *, client: Client | None = None) -> None:
         self.paths = paths
@@ -230,7 +296,8 @@ class App:
         self.client = client  # a ready-made LLM client; otherwise one is built from the provider
         self.catalogue = parts.load(paths.ksp_data)
         self._lock = threading.Lock()
-        self._last: tuple[designer.Design, flight.Script] | None = None
+        self._job: _Job | None = None
+        self._last: agent.DesignSession | None = None  # the most recent finished design
 
     # -- listing ---------------------------------------------------------------------------
 
@@ -246,80 +313,134 @@ class App:
 
     # -- generate --------------------------------------------------------------------------
 
-    def generate(self, mission_id: str, crew: int) -> dict[str, Any]:
+    def _client(self) -> Client:
         if self.client is None:
             if self.provider is None:
                 raise LlmError("no LLM is configured; set CRAFTWRIGHT_LLM_MODEL and the provider's key")
             self.client = Client(self.provider)
-        try:
-            design = designer.design(mission_id, crew, self.catalogue)
-        except (designer.DesignError, craftmod.CraftError, KeyError) as exc:
-            raise ValueError(str(exc).strip("'")) from exc
-        script = flight.write_script(design, self.client)
+        return self.client
+
+    def generate(self, mission_id: str, crew: int) -> None:
+        """Start a design run in the background; :meth:`job` reports how it goes."""
+        client = self._client()
+        agent.check(mission_id, crew, self.catalogue)
         with self._lock:
+            if self._job is not None and self._job.state == "running":
+                raise ValueError("a design is already running")
+            self._job = job = _Job()
+        threading.Thread(target=self._design, args=(job, mission_id, crew, client), daemon=True).start()
+
+    def _design(self, job: _Job, mission_id: str, crew: int, client: Client) -> None:
+        def note(text: str) -> None:
+            with self._lock:
+                job.events.append(text)
+
+        try:
             self.paths.out.mkdir(parents=True, exist_ok=True)
-            craft_path = craftmod.write(design.craft, self.paths.out / f"{design.name}.craft", self.catalogue)
-            script_path = self.paths.out / f"{design.name}.ks"
-            script_path.write_text(script.source, encoding="utf-8", newline="\n")
-            self._last = (design, script)
-        return {
-            "name": design.name,
-            "parts": design.part_count,
-            "mass": design.total_mass,
-            "cost": design.cost,
-            "craft_path": str(craft_path),
-            "script_path": str(script_path),
-            "brief": design.brief(),
-            "warnings": design.warnings + design.notes,
-            "script": script.source,
-            "script_warnings": script.warnings,
-            "stages": [
-                {"name": s.name, "phases": list(s.phases), "engine": s.engine, "tanks": len(s.tanks),
-                 "delta_v": s.delta_v, "required": s.required, "twr": s.twr, "wet_mass": s.wet_mass}
-                for s in design.stages
-            ],
-        }
+            session = agent.run(mission_id, crew, self.catalogue, client, self.paths.out, on_event=note)
+        except Exception as exc:  # the job must end in a state the page can show, whatever went wrong
+            with self._lock:
+                job.state = "failed"
+                job.error = str(exc) if isinstance(exc, (agent.AgentError, OSError)) else f"{type(exc).__name__}: {exc}"
+            return
+        with self._lock:
+            job.result, job.state = _result(session), "done"
+            self._last = session
+
+    def job(self) -> dict[str, Any]:
+        with self._lock:
+            job = self._job
+            if job is None:
+                return {"state": "idle", "events": [], "error": "", "result": None}
+            return {"state": job.state, "events": list(job.events), "error": job.error, "result": job.result}
 
     # -- install ---------------------------------------------------------------------------
 
-    def _require(self) -> tuple[designer.Design, flight.Script]:
+    def _require(self) -> tuple[str, Path, Path]:
         with self._lock:
-            if self._last is None:
-                raise ValueError("generate a craft first")
-            return self._last
+            session = self._last
+        if session is None or session.built is None or session.script is None:
+            raise ValueError("generate a craft first")
+        craft_path = Path(session.built["craft_path"])
+        return session.built["craft_name"], craft_path, craft_path.with_suffix(".ks")
 
     def install(self, ksp: str | None, save: str | None) -> str:
-        design, script = self._require()
+        name, craft_path, script_path = self._require()
         paths = self.paths.with_defaults(ksp, save)
         if paths.ksp is None:
             raise ValueError("set the KSP folder first")
-        vab = paths.ksp / "saves" / paths.save / "Ships" / "VAB"
-        boot = paths.ksp / "Ships" / "Script" / "boot"
         if not (paths.ksp / "GameData" / "Squad").is_dir():
             raise ValueError(f"{paths.ksp} does not look like a Kerbal Space Program folder")
-        vab.mkdir(parents=True, exist_ok=True)
-        boot.mkdir(parents=True, exist_ok=True)
-        craft_path = vab / f"{design.name}.craft"
-        script_path = boot / f"{design.name}.ks"
-        craftmod.write(design.craft, craft_path, self.catalogue)
-        script_path.write_text(script.source, encoding="utf-8", newline="\n")
-        return f"Installed {craft_path} and {script_path}."
+        vab = paths.ksp / "saves" / paths.save / "Ships" / "VAB"
+        boot = paths.ksp / "Ships" / "Script" / "boot"
+        try:
+            vab.mkdir(parents=True, exist_ok=True)
+            boot.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(craft_path, vab / f"{name}.craft")
+            shutil.copyfile(script_path, boot / f"{name}.ks")
+        except OSError as exc:
+            raise ValueError(f"the files could not be copied into {paths.ksp}: {exc}") from exc
+        return f"Installed {vab / f'{name}.craft'} and {boot / f'{name}.ks'}."
 
     # -- launch ----------------------------------------------------------------------------
 
     def launch(self, ksp: str | None, save: str | None) -> str:
-        design, _ = self._require()
+        name = self._require()[0]
         self.install(ksp, save)
         try:
             import krpc  # type: ignore[import-not-found]
         except ImportError as exc:
             raise ValueError("the krpc package is not installed: pip install 'ksp-craftwright[launcher]'") from exc
         try:
-            conn = krpc.connect(name="craftwright")
-            conn.space_center.launch_vessel_from_vab(design.name)
+            # A server that asks the player to approve each connection shows a dialog in the game;
+            # the wait gives the player time to answer it.
+            conn = krpc.connect(name="craftwright", handshake_timeout=60)
+            try:
+                # recover=False: a vessel already on the pad is the player's, so an occupied pad
+                # is an error rather than something to recover away.
+                conn.space_center.launch_vessel_from_vab(name, recover=False)
+            finally:
+                conn.close()
         except Exception as exc:  # kRPC raises its own error types
-            raise ValueError(f"kRPC could not launch the craft: {exc}") from exc
-        return f"Launched {design.name} from the VAB. The kOS boot script starts on the pad."
+            hint = ""
+            if "not clear" in str(exc).lower():
+                hint = "; the launch pad already holds a vessel: recover or move that one first"
+            raise ValueError(f"kRPC could not launch the craft: {exc}{hint}") from exc
+        return f"Launched {name} from the VAB. The kOS boot script starts on the pad."
+
+
+def _result(session: agent.DesignSession) -> dict[str, Any]:
+    """A finished design as the page shows it."""
+    built = session.built or {}
+    stages = []
+    for s in built.get("stages", []):
+        needed = [p["twr"] for p in s["phases"] if p["min_twr"] > 0]
+        stages.append({
+            "stage": s["stage"], "engine": s["engine"], "tanks": len(s["tanks"]),
+            "phases": [p["name"] for p in s["phases"]],
+            "delta_v": s["delta_v"], "required": s["required"],
+            "twr": min(needed) if needed else None, "wet_mass": s["wet_mass_t"],
+        })
+    craft_path = built.get("craft_path", "")
+    return {
+        "name": built.get("craft_name", ""),
+        "craft_path": craft_path,
+        "script_path": str(Path(craft_path).with_suffix(".ks")) if craft_path else "",
+        "parts": built.get("part_count", 0),
+        "mass": built.get("wet_mass_t", 0.0),
+        "cost": built.get("cost", 0),
+        "delta_v": built.get("total_delta_v", 0),
+        "required": built.get("mission_delta_v", 0),
+        "kos": built.get("kos"),
+        "notes": built.get("notes", []),
+        "stages": stages,
+        "staging": built.get("staging", []),
+        "script": session.script or "",
+        "script_warnings": session.script_warnings,
+        "summary": session.bench.summary,
+        "turns": session.turns,
+        "tool_calls": len(session.transcript),
+    }
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -346,6 +467,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(HTTPStatus.OK, PAGE.encode("utf-8"), "text/html; charset=utf-8")
         elif path == "/api/missions":
             self._json(HTTPStatus.OK, self.app.missions())
+        elif path == "/api/job":
+            self._json(HTTPStatus.OK, self.app.job())
         else:
             self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
@@ -357,18 +480,21 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError:
             self._json(HTTPStatus.BAD_REQUEST, {"error": "the request body is not JSON"})
             return
-        actions = {
-            "/api/generate": lambda: self.app.generate(str(body.get("mission", "")), int(body.get("crew", 0))),
-            "/api/install": lambda: {"message": self.app.install(body.get("ksp"), body.get("save"))},
-            "/api/launch": lambda: {"message": self.app.launch(body.get("ksp"), body.get("save"))},
-        }
-        action = actions.get(path)
-        if action is None:
-            self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
-            return
         try:
-            self._json(HTTPStatus.OK, action())
-        except (ValueError, LlmError, flight.ScriptError) as exc:
+            if path == "/api/generate":
+                mission = body.get("mission", "")
+                crew = body.get("crew", 0)
+                if not isinstance(mission, str) or isinstance(crew, bool) or not isinstance(crew, int):
+                    raise ValueError("the request needs a mission name and a whole-number crew")
+                self.app.generate(mission, crew)
+                self._json(HTTPStatus.OK, {"started": True})
+            elif path == "/api/install":
+                self._json(HTTPStatus.OK, {"message": self.app.install(body.get("ksp"), body.get("save"))})
+            elif path == "/api/launch":
+                self._json(HTTPStatus.OK, {"message": self.app.launch(body.get("ksp"), body.get("save"))})
+            else:
+                self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+        except (ValueError, LlmError) as exc:
             self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except Exception as exc:  # a bug: say so rather than dropping the connection
             self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
@@ -388,15 +514,3 @@ def serve(app: App, *, port: int = 8765, open_browser: bool = True) -> None:
         pass
     finally:
         server.server_close()
-
-
-def copy_install(paths: Paths, design: designer.Design, script: flight.Script) -> tuple[Path, Path]:  # pragma: no cover
-    """Copy a design into a KSP folder (used by the CLI's ``install`` command)."""
-    app = App.__new__(App)
-    app.paths = paths
-    app.catalogue = parts.load(paths.ksp_data)
-    app._lock = threading.Lock()
-    app._last = (design, script)
-    message = app.install(None, None)
-    vab = paths.ksp / "saves" / paths.save / "Ships" / "VAB"  # type: ignore[union-attr]
-    return vab / f"{design.name}.craft", paths.ksp / "Ships" / "Script" / "boot" / f"{design.name}.ks"  # type: ignore[union-attr]

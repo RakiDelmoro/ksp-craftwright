@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from craftwright.llm import Client, LlmError, Provider, validate
+from craftwright.llm import Client, LlmError, Provider, ToolCall, ToolTurn, validate
 
 OPENAI = Provider(kind="openai", base_url="https://api.openai.com/v1", model="gpt-4o-mini", api_key="sk-test")
 OLLAMA = Provider(kind="openai", base_url="http://localhost:11434/v1", model="qwen2.5:7b")
@@ -763,3 +763,373 @@ def test_validate_quotes_awkward_property_names() -> None:
         '$["a b"]: expected integer, got string ("x")',
         '$["2x"]: expected integer, got string ("y")',
     ]
+
+
+# -- complete_tools / tool_results ------------------------------------------
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "add_part",
+        "description": "Add a part to the rocket.",
+        "parameters": {
+            "type": "object",
+            "required": ["part"],
+            "properties": {"part": {"type": "string"}, "stack": {"type": "integer"}},
+        },
+    },
+    {
+        "name": "check_delta_v",
+        "description": "Estimate the delta-v of the current design.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+]
+OPENAI_WIRE_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": tool["name"],
+            "description": tool["description"],
+            "parameters": tool["parameters"],
+        },
+    }
+    for tool in TOOLS
+]
+ANTHROPIC_WIRE_TOOLS = [
+    {"name": tool["name"], "description": tool["description"], "input_schema": tool["parameters"]}
+    for tool in TOOLS
+]
+
+
+def openai_message(message: dict[str, Any]) -> FakeResponse:
+    return ok({"id": "cmpl-1", "choices": [{"index": 0, "message": message}]})
+
+
+def openai_call(call_id: str, name: str, arguments: Any) -> dict[str, Any]:
+    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
+
+
+def anthropic_blocks(*blocks: Any) -> FakeResponse:
+    return ok({"id": "msg-1", "content": list(blocks)})
+
+
+def tool_use(call_id: str, name: str, arguments: Any) -> dict[str, Any]:
+    return {"type": "tool_use", "id": call_id, "name": name, "input": arguments}
+
+
+def test_complete_tools_openai_request_shape() -> None:
+    opener = FakeOpener(openai_message({"role": "assistant", "content": "Thinking."}))
+    turn = Client(OPENAI, opener=opener).complete_tools(SYSTEM, MESSAGES, TOOLS, max_tokens=512, temperature=0.0)
+
+    assert turn == ToolTurn(text="Thinking.", calls=(), message={"role": "assistant", "content": "Thinking."})
+    assert opener.requests[0].full_url == "https://api.openai.com/v1/chat/completions"
+    assert opener.bodies == [
+        {
+            "model": "gpt-4o-mini",
+            "messages": [
+                {"role": "system", "content": SYSTEM},
+                {"role": "user", "content": "Reach a 100 km orbit."},
+            ],
+            "max_tokens": 512,
+            "temperature": 0.0,
+            "tools": OPENAI_WIRE_TOOLS,
+            "tool_choice": "auto",
+        }
+    ]
+
+
+def test_complete_tools_anthropic_request_shape() -> None:
+    opener = FakeOpener(anthropic_blocks({"type": "text", "text": "Thinking."}))
+    turn = Client(ANTHROPIC, opener=opener).complete_tools(SYSTEM, MESSAGES, TOOLS, max_tokens=512, temperature=0.0)
+
+    assert turn == ToolTurn(
+        text="Thinking.",
+        calls=(),
+        message={"role": "assistant", "content": [{"type": "text", "text": "Thinking."}]},
+    )
+    assert opener.requests[0].full_url == "https://api.anthropic.com/v1/messages"
+    assert opener.bodies == [
+        {
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 512,
+            "temperature": 0.0,
+            "system": SYSTEM,
+            "messages": [{"role": "user", "content": "Reach a 100 km orbit."}],
+            "tools": ANTHROPIC_WIRE_TOOLS,
+            "tool_choice": {"type": "auto"},
+        }
+    ]
+
+
+def test_complete_tools_openai_one_call() -> None:
+    message = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [openai_call("call_1", "add_part", '{"part": "lv-909", "stack": 1}')],
+    }
+    opener = FakeOpener(openai_message(message))
+
+    turn = Client(OPENAI, opener=opener).complete_tools(SYSTEM, MESSAGES, TOOLS)
+
+    assert turn.text == ""
+    assert turn.calls == (ToolCall(id="call_1", name="add_part", arguments={"part": "lv-909", "stack": 1}),)
+    assert turn.message == message
+
+
+def test_complete_tools_openai_several_calls_with_text() -> None:
+    message = {
+        "role": "assistant",
+        "content": [{"type": "text", "text": "Two "}, {"type": "text", "text": "steps."}],
+        "tool_calls": [
+            openai_call("call_1", "add_part", '{"part": "lv-909"}'),
+            openai_call("call_2", "check_delta_v", "{}"),
+        ],
+    }
+    opener = FakeOpener(openai_message(message))
+
+    turn = Client(OPENAI, opener=opener).complete_tools(SYSTEM, MESSAGES, TOOLS)
+
+    assert turn.text == "Two steps."
+    assert turn.calls == (
+        ToolCall(id="call_1", name="add_part", arguments={"part": "lv-909"}),
+        ToolCall(id="call_2", name="check_delta_v", arguments={}),
+    )
+    assert turn.message == message
+
+
+def test_complete_tools_anthropic_one_call() -> None:
+    block = tool_use("toolu_1", "add_part", {"part": "lv-909", "stack": 1})
+    opener = FakeOpener(anthropic_blocks(block))
+
+    turn = Client(ANTHROPIC, opener=opener).complete_tools(SYSTEM, MESSAGES, TOOLS)
+
+    assert turn.text == ""
+    assert turn.calls == (ToolCall(id="toolu_1", name="add_part", arguments={"part": "lv-909", "stack": 1}),)
+    assert turn.message == {"role": "assistant", "content": [block]}
+
+
+def test_complete_tools_anthropic_several_calls_with_text() -> None:
+    blocks = [
+        {"type": "text", "text": "Two steps. "},
+        tool_use("toolu_1", "add_part", {"part": "lv-909"}),
+        tool_use("toolu_2", "check_delta_v", {}),
+    ]
+    opener = FakeOpener(anthropic_blocks(*blocks))
+
+    turn = Client(ANTHROPIC, opener=opener).complete_tools(SYSTEM, MESSAGES, TOOLS)
+
+    assert turn.text == "Two steps. "
+    assert turn.calls == (
+        ToolCall(id="toolu_1", name="add_part", arguments={"part": "lv-909"}),
+        ToolCall(id="toolu_2", name="check_delta_v", arguments={}),
+    )
+    assert turn.message == {"role": "assistant", "content": blocks}
+
+
+def test_complete_tools_text_only_turn_has_no_calls() -> None:
+    opener = FakeOpener(openai_message({"role": "assistant", "content": "No tool needed."}))
+    assert Client(OPENAI, opener=opener).complete_tools(SYSTEM, MESSAGES, TOOLS).calls == ()
+
+    opener = FakeOpener(anthropic_blocks({"type": "text", "text": "No tool needed."}))
+    assert Client(ANTHROPIC, opener=opener).complete_tools(SYSTEM, MESSAGES, TOOLS).calls == ()
+
+
+def test_complete_tools_empty_turn_is_not_an_error() -> None:
+    opener = FakeOpener(openai_message({"role": "assistant", "content": None}))
+    turn = Client(OPENAI, opener=opener).complete_tools(SYSTEM, MESSAGES, TOOLS)
+    assert turn.text == "" and turn.calls == ()
+
+    opener = FakeOpener(anthropic_blocks())
+    turn = Client(ANTHROPIC, opener=opener).complete_tools(SYSTEM, MESSAGES, TOOLS)
+    assert turn.text == "" and turn.calls == ()
+    assert turn.message == {"role": "assistant", "content": []}
+
+
+def test_complete_tools_ignores_unknown_content_blocks() -> None:
+    opener = FakeOpener(
+        openai_message(
+            {
+                "role": "assistant",
+                "content": [{"type": "image_url", "image_url": {"url": "data:,"}}, {"type": "text", "text": "ok"}],
+                "tool_calls": [openai_call("call_1", "check_delta_v", "{}")],
+            }
+        )
+    )
+    turn = Client(OPENAI, opener=opener).complete_tools(SYSTEM, MESSAGES, TOOLS)
+    assert turn.text == "ok" and len(turn.calls) == 1
+
+    opener = FakeOpener(
+        anthropic_blocks(
+            {"type": "thinking", "thinking": "hmm"},
+            tool_use("toolu_1", "check_delta_v", {}),
+            "not even a block",
+        )
+    )
+    turn = Client(ANTHROPIC, opener=opener).complete_tools(SYSTEM, MESSAGES, TOOLS)
+    assert turn.text == "" and turn.calls == (ToolCall(id="toolu_1", name="check_delta_v", arguments={}),)
+
+
+def test_complete_tools_omits_tools_when_the_list_is_empty() -> None:
+    opener = FakeOpener(openai_message({"role": "assistant", "content": "ok"}))
+    Client(OPENAI, opener=opener).complete_tools(SYSTEM, MESSAGES, [])
+    assert "tools" not in opener.bodies[0] and "tool_choice" not in opener.bodies[0]
+
+    opener = FakeOpener(anthropic_blocks({"type": "text", "text": "ok"}))
+    Client(ANTHROPIC, opener=opener).complete_tools(SYSTEM, MESSAGES, [])
+    assert "tools" not in opener.bodies[0] and "tool_choice" not in opener.bodies[0]
+
+
+def test_openai_tool_results_and_the_next_request_round_trip() -> None:
+    message = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            openai_call("call_1", "add_part", '{"part": "lv-909"}'),
+            openai_call("call_2", "check_delta_v", "{}"),
+        ],
+    }
+    opener = FakeOpener(openai_message(message), openai_message({"role": "assistant", "content": "done"}))
+    client = Client(OPENAI, opener=opener)
+
+    turn = client.complete_tools(SYSTEM, MESSAGES, TOOLS)
+    results = client.tool_results(turn, [{"ok": True}, {"delta_v": 3200}])
+    assert results == [
+        {"role": "tool", "tool_call_id": "call_1", "content": '{"ok": true}'},
+        {"role": "tool", "tool_call_id": "call_2", "content": '{"delta_v": 3200}'},
+    ]
+
+    client.complete_tools(SYSTEM, [*MESSAGES, turn.message, *results], TOOLS)
+    assert opener.bodies[1]["messages"] == [
+        {"role": "system", "content": SYSTEM},
+        *MESSAGES,
+        message,
+        *results,
+    ]
+
+
+def test_anthropic_tool_results_and_the_next_request_round_trip() -> None:
+    blocks = [tool_use("toolu_1", "add_part", {"part": "lv-909"}), tool_use("toolu_2", "check_delta_v", {})]
+    opener = FakeOpener(anthropic_blocks(*blocks), anthropic_blocks({"type": "text", "text": "done"}))
+    client = Client(ANTHROPIC, opener=opener)
+
+    turn = client.complete_tools(SYSTEM, MESSAGES, TOOLS)
+    results = client.tool_results(turn, [{"ok": True}, {"delta_v": 3200}])
+    assert results == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": '{"ok": true}'},
+                {"type": "tool_result", "tool_use_id": "toolu_2", "content": '{"delta_v": 3200}'},
+            ],
+        }
+    ]
+
+    client.complete_tools(SYSTEM, [*MESSAGES, turn.message, *results], TOOLS)
+    assert opener.bodies[1]["messages"] == [
+        *MESSAGES,
+        {"role": "assistant", "content": blocks},
+        *results,
+    ]
+
+
+def test_tool_results_for_a_turn_without_calls_is_empty() -> None:
+    turn = ToolTurn(text="nothing to do", calls=(), message={"role": "assistant", "content": "nothing to do"})
+    assert Client(OPENAI).tool_results(turn, []) == []
+    assert Client(ANTHROPIC).tool_results(turn, []) == []
+
+
+def test_tool_results_encode_any_json_serialisable_value() -> None:
+    turn = ToolTurn(
+        text="",
+        calls=(
+            ToolCall(id="c1", name="t", arguments={}),
+            ToolCall(id="c2", name="t", arguments={}),
+            ToolCall(id="c3", name="t", arguments={}),
+            ToolCall(id="c4", name="t", arguments={}),
+            ToolCall(id="c5", name="t", arguments={}),
+        ),
+        message={"role": "assistant", "content": None},
+    )
+    results = Client(OPENAI).tool_results(turn, [None, "plain", 1.5, [1, "two"], {1: "int key"}])
+    assert [message["content"] for message in results] == ["null", '"plain"', "1.5", '[1, "two"]', '{"1": "int key"}']
+
+
+def test_tool_results_must_answer_every_call() -> None:
+    turn = ToolTurn(text="", calls=(ToolCall(id="c1", name="t", arguments={}),), message={})
+    with pytest.raises(LlmError, match="tool results"):
+        Client(OPENAI).tool_results(turn, [])
+
+
+def test_openai_tool_arguments_that_are_not_json() -> None:
+    opener = FakeOpener(
+        openai_message(
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [openai_call("call_1", "add_part", '{"part": "lv-909"')],
+            }
+        )
+    )
+    with pytest.raises(LlmError) as caught:
+        Client(OPENAI, opener=opener).complete_tools(SYSTEM, MESSAGES, TOOLS)
+
+    message = str(caught.value)
+    assert "add_part" in message
+    assert '{"part": "lv-909"' in message
+
+
+def test_openai_tool_arguments_that_are_not_an_object() -> None:
+    opener = FakeOpener(
+        openai_message(
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [openai_call("call_1", "add_part", '["lv-909"]')],
+            }
+        )
+    )
+    with pytest.raises(LlmError) as caught:
+        Client(OPENAI, opener=opener).complete_tools(SYSTEM, MESSAGES, TOOLS)
+
+    message = str(caught.value)
+    assert "add_part" in message
+    assert '["lv-909"]' in message
+
+
+def test_anthropic_tool_input_that_is_not_an_object() -> None:
+    opener = FakeOpener(anthropic_blocks({"type": "tool_use", "id": "toolu_1", "name": "add_part", "input": ["lv-909"]}))
+    with pytest.raises(LlmError) as caught:
+        Client(ANTHROPIC, opener=opener).complete_tools(SYSTEM, MESSAGES, TOOLS)
+
+    message = str(caught.value)
+    assert "add_part" in message
+    assert '["lv-909"]' in message
+
+
+def test_tool_request_falls_back_to_max_completion_tokens() -> None:
+    opener = FakeOpener(
+        http_error(400, '{"error": {"message": "Unsupported parameter: \'max_tokens\' is not supported."}}'),
+        openai_message({"role": "assistant", "content": "done"}),
+    )
+    turn = Client(OPENAI, opener=opener).complete_tools(SYSTEM, MESSAGES, TOOLS, max_tokens=99)
+
+    assert turn.text == "done"
+    first, second = opener.bodies
+    assert first["max_tokens"] == 99 and "max_completion_tokens" not in first
+    assert second["max_completion_tokens"] == 99 and "max_tokens" not in second
+    assert second["tools"] == OPENAI_WIRE_TOOLS
+    assert second["tool_choice"] == "auto"
+    assert "response_format" not in second
+
+
+def test_tool_request_400_without_a_known_hint_is_not_retried() -> None:
+    opener = FakeOpener(http_error(400, '{"error": {"message": "model not found"}}'))
+    with pytest.raises(LlmError, match="model not found"):
+        Client(OPENAI, opener=opener).complete_tools(SYSTEM, MESSAGES, TOOLS)
+    assert len(opener.requests) == 1
+
+
+def test_complete_tools_rejects_a_role_it_does_not_own() -> None:
+    opener = FakeOpener()
+    with pytest.raises(LlmError, match="role"):
+        Client(OPENAI, opener=opener).complete_tools(SYSTEM, [{"role": "system", "content": "x"}], TOOLS)
+    assert opener.requests == []
