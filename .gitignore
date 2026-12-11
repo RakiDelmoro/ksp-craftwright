@@ -9,3 +9,11 @@ ksp-data/
 
 # Generated deliverables.
 out/
+
+# PyInstaller build output.
+build/
+dist/
+
+# The user's LLM API key and local settings: never committed.
+ppq-key.txt
+settings.json

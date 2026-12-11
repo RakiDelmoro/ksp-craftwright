@@ -13,10 +13,16 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import pytest
 
-from craftwright import flighttools
+from craftwright import flighttools, settings
 from craftwright.llm import Client, LlmError, Provider, ToolCall, ToolTurn
 
-STUB = Provider("openai", "http://stub.invalid/v1", "scripted-model")
+STUB = Provider("http://stub.invalid/v1", "scripted-model")
+
+
+@pytest.fixture(autouse=True)
+def own_settings_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every test gets its own settings folder, so no test can read or spend the real API key."""
+    monkeypatch.setattr(settings, "default_home", lambda: tmp_path / "home")
 
 
 class Scripted(Client):

@@ -1,36 +1,27 @@
-"""LLM client: one narrow interface over the OpenAI-compatible and Anthropic wire protocols.
+"""LLM client: one narrow interface over the OpenAI-compatible chat API that PPQ serves.
 
 The module speaks plain HTTP with :mod:`urllib.request`; it makes no network call at
-import time and sends nothing anywhere except the ``base_url`` the caller configured.
+import time and sends nothing anywhere except the ``base_url`` the caller configured. An API
+key goes out only over ``https://``, or to ``localhost``, and never appears in an error message.
 """
 
 from __future__ import annotations
 
 import json
 import math
-import os
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
-__all__ = ["Client", "LlmError", "Provider", "ToolCall", "ToolTurn", "validate"]
+__all__ = ["Client", "LlmError", "Model", "Provider", "ToolCall", "ToolTurn", "list_models", "validate"]
 
-_ENV_PROVIDER = "CRAFTWRIGHT_LLM_PROVIDER"
-_ENV_BASE_URL = "CRAFTWRIGHT_LLM_BASE_URL"
-_ENV_MODEL = "CRAFTWRIGHT_LLM_MODEL"
-_ENV_API_KEY = "CRAFTWRIGHT_LLM_API_KEY"
-
-_DEFAULT_BASE_URLS = {
-    "openai": "https://api.openai.com/v1",
-    "anthropic": "https://api.anthropic.com",
-}
-_FALLBACK_KEY_VARS = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY"}
-_ANTHROPIC_VERSION = "2023-06-01"
-_EMIT_TOOL_DESCRIPTION = "Emit the answer. The tool input must satisfy the schema exactly."
 _ERROR_BODY_LIMIT = 500
+_LOOPBACK = ("localhost", "127.0.0.1", "::1")
+_KEY = re.compile(r"sk-[A-Za-z0-9_-]{8,}")  # what an API key looks like, to keep it out of messages
 
 
 class LlmError(RuntimeError):
@@ -41,33 +32,14 @@ class LlmError(RuntimeError):
 class Provider:
     """Where and how to talk to a model."""
 
-    kind: str  # "openai" | "anthropic"
-    base_url: str  # "https://api.openai.com/v1" | "http://localhost:11434/v1" | "https://api.anthropic.com"
+    base_url: str  # "https://api.ppq.ai/v1"
     model: str
-    api_key: str = ""  # may be empty for a local endpoint
+    api_key: str = field(default="", repr=False)  # never shown
     timeout: float = 120.0
-
-    @staticmethod
-    def from_env(env: Mapping[str, str] | None = None) -> "Provider":
-        """Build a provider from ``CRAFTWRIGHT_LLM_*`` (plus the usual vendor key variables)."""
-        source: Mapping[str, str] = os.environ if env is None else env
-        kind = (source.get(_ENV_PROVIDER) or "").strip().lower() or "openai"
-        if kind not in _DEFAULT_BASE_URLS:
-            raise LlmError(f"{_ENV_PROVIDER} must be 'openai' or 'anthropic', got {kind!r}")
-        model = (source.get(_ENV_MODEL) or "").strip()
-        if not model:
-            raise LlmError(
-                f"{_ENV_MODEL} is not set; export it to the name of the model your provider serves"
-            )
-        base_url = (source.get(_ENV_BASE_URL) or "").strip().rstrip("/") or _DEFAULT_BASE_URLS[kind]
-        api_key = (source.get(_ENV_API_KEY) or "").strip() or (
-            source.get(_FALLBACK_KEY_VARS[kind]) or ""
-        ).strip()
-        return Provider(kind=kind, base_url=base_url, model=model, api_key=api_key)
 
 
 class _HttpStatus(Exception):
-    """A non-2xx response, kept separate so the OpenAI 400 fallbacks can inspect it."""
+    """A non-2xx response, kept separate so the 400 fallbacks can inspect it."""
 
     def __init__(self, status: int, body: str) -> None:
         super().__init__(f"HTTP {status}")
@@ -76,16 +48,21 @@ class _HttpStatus(Exception):
 
 
 @dataclass
-class _OpenAiTuning:
+class _Tuning:
     """Body adjustments applied after a 400; each one is applied at most once."""
 
     max_completion_tokens: bool = False
     drop_temperature: bool = False
-    json_object: bool = False
 
 
 def _snippet(text: str, limit: int = _ERROR_BODY_LIMIT) -> str:
-    collapsed = text.strip()
+    """A short piece of server text for an error message, with anything shaped like an API key hidden.
+
+    A provider that rejects a key may quote it back in the error body, and that body is shown on
+    the page and in the console. The key is hidden before the text is cut, so a key that straddles
+    the cut is hidden whole.
+    """
+    collapsed = _KEY.sub("[key hidden]", text.strip())
     if len(collapsed) > limit:
         collapsed = collapsed[:limit] + "..."
     return collapsed
@@ -98,13 +75,6 @@ def _plain(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_plain(item) for item in value]
     return value
-
-
-def _schema_instruction(schema: Mapping[str, Any]) -> str:
-    return (
-        "Answer with a single JSON object and nothing else. It must validate against this "
-        "JSON Schema:\n" + json.dumps(schema, indent=2, ensure_ascii=False)
-    )
 
 
 def _content_text(content: Any) -> str:
@@ -120,20 +90,6 @@ def _content_text(content: Any) -> str:
                 parts.append(part["text"])
         return "".join(parts)
     return ""
-
-
-def _parse_json_answer(text: str) -> Any:
-    """Parse a model answer as JSON, tolerating a ```json fence around it."""
-    candidate = text.strip()
-    if "```" in candidate:
-        rest = candidate[candidate.index("```") + 3 :]
-        newline = rest.find("\n")
-        if newline == -1:
-            raise ValueError("the code fence is never closed")
-        rest = rest[newline + 1 :]
-        closing = rest.find("```")
-        candidate = (rest[:closing] if closing != -1 else rest).strip()
-    return json.loads(candidate)
 
 
 def _read_error_body(exc: urllib.error.HTTPError) -> str:
@@ -167,9 +123,59 @@ def _read_response(response: Any, url: str, timeout: float) -> tuple[int, str]:
             if callable(close):
                 close()
     except TimeoutError as exc:
-        raise LlmError(f"POST {url} timed out after {timeout} s") from exc
+        raise LlmError(f"the request to {url} timed out after {timeout} s") from exc
     except Exception as exc:
         raise LlmError(f"reading the response from {url} failed: {exc}") from exc
+
+
+def _request_json(
+    url: str,
+    headers: Mapping[str, str],
+    payload: Mapping[str, Any] | None,
+    timeout: float,
+    opener: Callable[..., Any],
+    hide: Callable[[str], str],
+) -> dict[str, Any]:
+    """One request and its JSON-object answer. ``payload`` None sends a GET, anything else a POST.
+
+    Whatever goes wrong is an :class:`LlmError` (or :class:`_HttpStatus` for a non-2xx answer)
+    that says what failed and what the server said, with ``hide`` applied to the server's text.
+    """
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+        raise LlmError(f"refusing to send a request to {url!r}: only http:// and https:// are supported")
+    method = "GET" if payload is None else "POST"
+    try:
+        data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise LlmError(f"the request body could not be encoded as JSON: {exc}") from exc
+    request = urllib.request.Request(url, data=data, headers=dict(headers), method=method)
+    try:
+        response = opener(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        raise _HttpStatus(exc.code, hide(_read_error_body(exc))) from exc
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise LlmError(f"{method} {url} timed out after {timeout} s") from exc
+        raise LlmError(f"{method} {url} failed: {exc.reason}") from exc
+    except TimeoutError as exc:
+        raise LlmError(f"{method} {url} timed out after {timeout} s") from exc
+    except Exception as exc:
+        raise LlmError(f"{method} {url} failed: {exc}") from exc
+    status, text = _read_response(response, url, timeout)
+    text = hide(text)  # from here on, nothing quoted from the server can carry the key
+    if not 200 <= status < 300:
+        raise _HttpStatus(status, text)
+    try:
+        parsed = json.loads(text)
+    except ValueError as exc:
+        raise LlmError(
+            f"the response from {url} is not valid JSON ({exc}); server said: {_snippet(text)}"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise LlmError(
+            f"the response from {url} is not a JSON object; server said: {_snippet(text)}"
+        )
+    return parsed
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,11 +193,11 @@ class ToolTurn:
 
     text: str  # the assistant's text in this turn; "" when it sent none
     calls: tuple[ToolCall, ...]  # empty when the model called no tool
-    message: dict[str, Any]  # the assistant message to append to `messages` verbatim, in this provider's own shape
+    message: dict[str, Any]  # the assistant message to append to `messages` verbatim
 
 
 class Client:
-    """Sends chat requests to one :class:`Provider` and returns the model's text or JSON."""
+    """Sends chat requests to one :class:`Provider` and returns the model's tool-calling turns."""
 
     def __init__(
         self,
@@ -199,84 +205,10 @@ class Client:
         *,
         opener: Callable[..., Any] = urllib.request.urlopen,
     ) -> None:
-        if provider.kind not in _DEFAULT_BASE_URLS:
-            raise LlmError(f"unknown provider kind {provider.kind!r}; expected 'openai' or 'anthropic'")
         self.provider = provider
         self._opener = opener
 
     # -- public API ---------------------------------------------------------
-
-    def complete(
-        self,
-        system: str,
-        messages: Sequence[Mapping[str, str]],
-        *,
-        max_tokens: int = 4096,
-        temperature: float = 0.2,
-    ) -> str:
-        """Return the assistant's text answer."""
-        try:
-            _check_inputs(system, messages)
-            answer, _ = self._call(
-                system,
-                messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                schema=None,
-                tuning=_OpenAiTuning(),
-            )
-            return answer
-        except LlmError:
-            raise
-        except Exception as exc:  # no urllib/socket/json/KeyError/IndexError/TypeError escapes
-            raise LlmError(f"the {self.provider.kind} request failed: {exc!r}") from exc
-
-    def complete_json(
-        self,
-        system: str,
-        messages: Sequence[Mapping[str, str]],
-        schema: Mapping[str, Any],
-        *,
-        max_tokens: int = 4096,
-        temperature: float = 0.2,
-    ) -> dict[str, Any]:
-        """Return an answer that satisfies ``schema``, asking the model once to repair a violation."""
-        try:
-            _check_inputs(system, messages)
-            plain_schema = _plain(schema)
-            if not isinstance(plain_schema, dict):
-                raise LlmError("schema must be a JSON object")
-            tuning = _OpenAiTuning()
-            raw, _ = self._call(
-                system,
-                messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                schema=plain_schema,
-                tuning=tuning,
-            )
-            value, problems = _decode_and_validate(raw, plain_schema)
-            if problems:
-                raw, _ = self._call(
-                    system,
-                    [*messages, {"role": "assistant", "content": raw},
-                     {"role": "user", "content": _repair_instruction(problems)}],
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    schema=plain_schema,
-                    tuning=tuning,
-                )
-                value, problems = _decode_and_validate(raw, plain_schema)
-                if problems:
-                    raise LlmError(
-                        "the model's answer still does not satisfy the schema after one repair "
-                        "request: " + "; ".join(problems)
-                    )
-            return value
-        except LlmError:
-            raise
-        except Exception as exc:
-            raise LlmError(f"the {self.provider.kind} request failed: {exc!r}") from exc
 
     def complete_tools(
         self,
@@ -290,46 +222,33 @@ class Client:
         """Return one assistant turn, which may hold text, tool calls, both or neither."""
         try:
             _check_inputs(system, messages)
-            wire_tools = [_wire_tool(tool, index, self.provider.kind) for index, tool in enumerate(tools)]
-            if self.provider.kind == "openai":
-                url = f"{self.provider.base_url.rstrip('/')}/chat/completions"
-                tuning = _OpenAiTuning()
-                while True:
-                    body = self._openai_body(
-                        system, messages, max_tokens, temperature, None, tuning
-                    )
-                    _add_tools(body, wire_tools, "auto")
-                    try:
-                        data = self._exchange(url, self._openai_headers(), body)
-                    except _HttpStatus as exc:
-                        if exc.status == 400 and _apply_openai_fallbacks(
-                            exc.body, tuning, has_schema=False
-                        ):
-                            continue
-                        raise LlmError(
-                            f"POST {url} failed with HTTP {exc.status}: {_snippet(exc.body)}"
-                        ) from exc
-                    break
-                return _openai_tool_turn(data, url)
-            url = self._anthropic_url()
-            body = self._anthropic_body(system, messages, max_tokens, temperature, None)
-            _add_tools(body, wire_tools, {"type": "auto"})
-            try:
-                data = self._exchange(url, self._anthropic_headers(), body)
-            except _HttpStatus as exc:
-                raise LlmError(
-                    f"POST {url} failed with HTTP {exc.status}: {_snippet(exc.body)}"
-                ) from exc
-            return _anthropic_tool_turn(data, url)
+            wire_tools = [_wire_tool(tool, index) for index, tool in enumerate(tools)]
+            url = f"{self.provider.base_url.rstrip('/')}/chat/completions"
+            tuning = _Tuning()
+            while True:
+                body = self._body(system, messages, max_tokens, temperature, tuning)
+                _add_tools(body, wire_tools)
+                try:
+                    data = self._exchange(url, body)
+                except _HttpStatus as exc:
+                    if exc.status == 400 and _apply_fallbacks(exc.body, tuning):
+                        continue
+                    raise LlmError(
+                        f"POST {url} failed with HTTP {exc.status}: {_snippet(exc.body)}"
+                    ) from exc
+                break
+            return _tool_turn(data, url)
         except LlmError:
             raise
-        except Exception as exc:
-            raise LlmError(f"the {self.provider.kind} request failed: {exc!r}") from exc
+        except Exception as exc:  # no urllib/socket/json/KeyError/IndexError/TypeError escapes
+            raise LlmError(f"the request failed: {exc!r}") from exc
 
     def tool_results(self, turn: ToolTurn, results: Sequence[Any]) -> list[dict[str, Any]]:
-        """The messages that answer ``turn.calls``, one per call and in the same order, in this
-        provider's shape. ``results`` are JSON-serialisable values (usually dicts); each is sent
-        as JSON text. Works for a turn with zero calls (returns ``[]``)."""
+        """The messages that answer ``turn.calls``, one per call and in the same order.
+
+        ``results`` are JSON-serialisable values (usually dicts); each is sent as JSON text.
+        Works for a turn with zero calls (returns ``[]``).
+        """
         try:
             answers = list(results)
             if len(answers) != len(turn.calls):
@@ -341,155 +260,38 @@ class Client:
             raise
         except Exception as exc:
             raise LlmError(f"the tool results could not be built: {exc!r}") from exc
-        if self.provider.kind == "openai":
-            return [
-                {"role": "tool", "tool_call_id": call.id, "content": text}
-                for call, text in zip(turn.calls, encoded)
-            ]
-        if not turn.calls:
-            return []
         return [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "tool_result", "tool_use_id": call.id, "content": text}
-                    for call, text in zip(turn.calls, encoded)
-                ],
-            }
+            {"role": "tool", "tool_call_id": call.id, "content": text}
+            for call, text in zip(turn.calls, encoded)
         ]
 
     # -- transport ----------------------------------------------------------
 
-    def _call(
-        self,
-        system: str,
-        messages: Sequence[Mapping[str, str]],
-        *,
-        max_tokens: int,
-        temperature: float,
-        schema: Mapping[str, Any] | None,
-        tuning: _OpenAiTuning,
-    ) -> tuple[str, Any]:
-        """Return ``(text to quote back to the model, decoded answer)``."""
-        if self.provider.kind == "openai":
-            text = self._openai_call(
-                system,
-                messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                schema=schema,
-                tuning=tuning,
-            )
-            return text, text
-        data = self._anthropic_call(
-            system,
-            messages,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            schema=schema,
-        )
-        url = self._anthropic_url()
-        if schema is None:
-            return _anthropic_text(data, url), None
-        value = _anthropic_tool_input(data, url)
-        try:
-            raw = json.dumps(value, ensure_ascii=False)
-        except (TypeError, ValueError) as exc:
-            raise LlmError(f"the tool input from the model is not JSON-encodable: {exc}") from exc
-        return raw, value
+    def _hide(self, text: str) -> str:
+        """Server text with this provider's key taken out, whatever shape the key has."""
+        key = self.provider.api_key
+        return text.replace(key, "[key hidden]") if len(key) >= 8 else text
 
-    def _exchange(
-        self, url: str, headers: Mapping[str, str], payload: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
-            raise LlmError(f"refusing to POST to {url!r}: only http:// and https:// are supported")
-        try:
-            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        except (TypeError, ValueError) as exc:
-            raise LlmError(f"the request body could not be encoded as JSON: {exc}") from exc
-        request = urllib.request.Request(url, data=data, headers=dict(headers), method="POST")
-        timeout = self.provider.timeout
-        try:
-            response = self._opener(request, timeout=timeout)
-        except urllib.error.HTTPError as exc:
-            raise _HttpStatus(exc.code, _read_error_body(exc)) from exc
-        except urllib.error.URLError as exc:
-            if isinstance(exc.reason, TimeoutError):
-                raise LlmError(f"POST {url} timed out after {timeout} s") from exc
-            raise LlmError(f"POST {url} failed: {exc.reason}") from exc
-        except TimeoutError as exc:
-            raise LlmError(f"POST {url} timed out after {timeout} s") from exc
-        except Exception as exc:
-            raise LlmError(f"POST {url} failed: {exc}") from exc
-        status, text = _read_response(response, url, timeout)
-        if not 200 <= status < 300:
-            raise _HttpStatus(status, text)
-        try:
-            parsed = json.loads(text)
-        except ValueError as exc:
-            raise LlmError(
-                f"the response from {url} is not valid JSON ({exc}); server said: {_snippet(text)}"
-            ) from exc
-        if not isinstance(parsed, dict):
-            raise LlmError(
-                f"the response from {url} is not a JSON object; server said: {_snippet(text)}"
-            )
-        return parsed
-
-    # -- OpenAI-compatible --------------------------------------------------
-
-    def _openai_call(
-        self,
-        system: str,
-        messages: Sequence[Mapping[str, str]],
-        *,
-        max_tokens: int,
-        temperature: float,
-        schema: Mapping[str, Any] | None,
-        tuning: _OpenAiTuning,
-    ) -> str:
-        url = f"{self.provider.base_url.rstrip('/')}/chat/completions"
-        headers = self._openai_headers()
-        while True:
-            body = self._openai_body(
-                system, messages, max_tokens, temperature, schema, tuning
-            )
-            try:
-                data = self._exchange(url, headers, body)
-            except _HttpStatus as exc:
-                if exc.status == 400 and _apply_openai_fallbacks(
-                    exc.body, tuning, has_schema=schema is not None
-                ):
-                    continue
-                raise LlmError(
-                    f"POST {url} failed with HTTP {exc.status}: {_snippet(exc.body)}"
-                ) from exc
-            return _openai_text(data, url)
-
-    def _openai_headers(self) -> dict[str, str]:
+    def _exchange(self, url: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        target = urllib.parse.urlsplit(url)
+        if self.provider.api_key and target.scheme == "http" and target.hostname not in _LOOPBACK:
+            raise LlmError(f"refusing to send the API key to {url!r} in clear text: use https://")
         headers = {"content-type": "application/json", "accept": "application/json"}
         if self.provider.api_key:
             headers["authorization"] = f"Bearer {self.provider.api_key}"
-        return headers
+        return _request_json(url, headers, payload, self.provider.timeout, self._opener, self._hide)
 
-    def _openai_body(
+    def _body(
         self,
         system: str,
         messages: Sequence[Mapping[str, Any]],
         max_tokens: int,
         temperature: float,
-        schema: Mapping[str, Any] | None,
-        tuning: _OpenAiTuning,
+        tuning: _Tuning,
     ) -> dict[str, Any]:
-        prompt = system
-        if schema is not None and tuning.json_object:
-            prompt = f"{system}\n\n{_schema_instruction(schema)}"
         body: dict[str, Any] = {
             "model": self.provider.model,
-            "messages": [
-                {"role": "system", "content": prompt},
-                *_wire_messages(messages, merge_roles=False),
-            ],
+            "messages": [{"role": "system", "content": system}, *_wire_messages(messages)],
             "max_tokens": max_tokens,
         }
         if tuning.max_completion_tokens:
@@ -497,90 +299,99 @@ class Client:
             body["max_completion_tokens"] = max_tokens
         if not tuning.drop_temperature:
             body["temperature"] = temperature
-        if schema is not None:
-            body["response_format"] = (
-                {"type": "json_object"}
-                if tuning.json_object
-                else {
-                    "type": "json_schema",
-                    "json_schema": {"name": "emit", "schema": schema, "strict": True},
-                }
-            )
-        return body
-
-    # -- Anthropic ----------------------------------------------------------
-
-    def _anthropic_url(self) -> str:
-        return f"{self.provider.base_url.rstrip('/')}/v1/messages"
-
-    def _anthropic_call(
-        self,
-        system: str,
-        messages: Sequence[Mapping[str, str]],
-        *,
-        max_tokens: int,
-        temperature: float,
-        schema: Mapping[str, Any] | None,
-    ) -> dict[str, Any]:
-        url = self._anthropic_url()
-        body = self._anthropic_body(system, messages, max_tokens, temperature, schema)
-        try:
-            return self._exchange(url, self._anthropic_headers(), body)
-        except _HttpStatus as exc:
-            raise LlmError(
-                f"POST {url} failed with HTTP {exc.status}: {_snippet(exc.body)}"
-            ) from exc
-
-    def _anthropic_headers(self) -> dict[str, str]:
-        headers = {"content-type": "application/json", "anthropic-version": _ANTHROPIC_VERSION}
-        if self.provider.api_key:
-            headers["x-api-key"] = self.provider.api_key
-        return headers
-
-    def _anthropic_body(
-        self,
-        system: str,
-        messages: Sequence[Mapping[str, Any]],
-        max_tokens: int,
-        temperature: float,
-        schema: Mapping[str, Any] | None,
-    ) -> dict[str, Any]:
-        body: dict[str, Any] = {
-            "model": self.provider.model,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "system": system,
-            "messages": _wire_messages(messages, merge_roles=True),
-        }
-        if schema is not None:
-            body["tools"] = [
-                {"name": "emit", "description": _EMIT_TOOL_DESCRIPTION, "input_schema": schema}
-            ]
-            body["tool_choice"] = {"type": "tool", "name": "emit"}
         return body
 
 
-def _wire_messages(messages: Sequence[Mapping[str, Any]], *, merge_roles: bool) -> list[dict[str, Any]]:
-    """Copy the messages onto the wire, keeping any extra keys (tool calls, blocks) verbatim.
+@dataclass(frozen=True, slots=True)
+class Model:
+    """One chat model an OpenAI-compatible ``/models`` endpoint lists."""
 
-    ``merge_roles`` joins consecutive same-role turns, which the Anthropic API rejects: string
-    contents are joined with a blank line and block lists are concatenated, so neither the
-    assistant turn nor its tool results are altered.
+    id: str
+    name: str
+    popular: bool
+    context: int  # tokens; 0 when the endpoint does not say
+    input_price: float | None  # USD per million tokens; None when it varies or is not given
+    output_price: float | None
+    usable: bool  # whether this client's tool calls can drive it
+    reason: str = ""  # why not, when it cannot
+
+
+def _unusable_reason(parameters: Any) -> str:
+    """Why this client cannot drive a model that declares ``parameters``, or "" when it can.
+
+    :meth:`Client.complete_tools` sends ``tools``, ``tool_choice`` and a token limit, so a model
+    has to take all three. No list at all means unknown, which is not assumed to work.
     """
-    wire: list[dict[str, Any]] = []
-    for message in messages:
-        turn = _plain(dict(message))
-        previous = wire[-1] if wire else None
-        if merge_roles and previous is not None and previous["role"] == turn["role"]:
-            before, after = previous.get("content"), turn.get("content")
-            if isinstance(before, str) and isinstance(after, str):
-                previous["content"] = before + "\n\n" + after
-                continue
-            if isinstance(before, list) and isinstance(after, list):
-                previous["content"] = [*before, *after]
-                continue
-        wire.append(turn)
-    return wire
+    if not isinstance(parameters, (list, tuple)):
+        return "tool support unknown"
+    if "tools" not in parameters:
+        return "no tool calling"
+    if "tool_choice" not in parameters:
+        return "no tool_choice"
+    if "max_tokens" not in parameters and "max_completion_tokens" not in parameters:
+        return "no token limit"
+    return ""
+
+
+def _count(value: Any) -> int:
+    return int(value) if _is_number(value) and value >= 0 else 0
+
+
+def _price(value: Any) -> float | None:
+    """A price per million tokens; None when it is not given or varies (PPQ writes -1 for routers)."""
+    return float(value) if _is_number(value) and value >= 0 else None
+
+
+def _model(entry: Mapping[str, Any]) -> Model:
+    reason = _unusable_reason(entry.get("supported_parameters"))
+    pricing = entry.get("pricing")
+    pricing = pricing if isinstance(pricing, Mapping) else {}
+    name = entry.get("name")
+    return Model(
+        id=entry["id"],
+        name=name if isinstance(name, str) and name else entry["id"],
+        popular=entry.get("popular") is True,
+        context=_count(entry.get("context_length")),
+        input_price=_price(pricing.get("input_per_1M_tokens")),
+        output_price=_price(pricing.get("output_per_1M_tokens")),
+        usable=not reason,
+        reason=reason,
+    )
+
+
+def list_models(
+    base_url: str,
+    *,
+    timeout: float = 30.0,
+    opener: Callable[..., Any] = urllib.request.urlopen,
+) -> list[Model]:
+    """The chat models at ``base_url/models``: popular ones first, then by name."""
+    url = f"{base_url.rstrip('/')}/models"
+    try:
+        data = _request_json(url, {"accept": "application/json"}, None, timeout, opener, lambda text: text)
+    except _HttpStatus as exc:
+        raise LlmError(f"GET {url} failed with HTTP {exc.status}: {_snippet(exc.body)}") from exc
+    entries = data.get("data")
+    if not isinstance(entries, list):
+        raise LlmError(
+            f"the model list from {url} has no 'data' list; server said: {_snippet(json.dumps(data))}"
+        )
+    models: list[Model] = []
+    for entry in entries:
+        if not isinstance(entry, Mapping) or not isinstance(entry.get("id"), str) or not entry["id"]:
+            raise LlmError(
+                f"the model list from {url} has an entry without an id; "
+                f"server said: {_snippet(json.dumps(data))}"
+            )
+        if entry.get("type", "chat") == "chat":
+            models.append(_model(entry))
+    models.sort(key=lambda m: (not m.popular, m.name.casefold(), m.id))
+    return models
+
+
+def _wire_messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Copy the messages onto the wire, keeping any extra keys (tool calls) verbatim."""
+    return [_plain(dict(message)) for message in messages]
 
 
 _ROLES = ("user", "assistant", "tool")
@@ -602,14 +413,14 @@ def _check_inputs(system: str, messages: Sequence[Mapping[str, Any]]) -> None:
             continue
         if isinstance(content, list) and all(isinstance(block, Mapping) for block in content):
             continue
-        # An OpenAI assistant turn that only calls tools carries ``content: null``.
+        # An assistant turn that only calls tools carries ``content: null``.
         if content is None and role == "assistant" and "tool_calls" in message:
             continue
         raise LlmError(f"messages[{index}].content must be a string or a list of content blocks")
 
 
-def _wire_tool(tool: Mapping[str, Any], index: int, kind: str) -> dict[str, Any]:
-    """Map one provider-neutral tool onto the provider's own tool shape."""
+def _wire_tool(tool: Mapping[str, Any], index: int) -> dict[str, Any]:
+    """Map one provider-neutral tool onto the function shape the API takes."""
     if not isinstance(tool, Mapping):
         raise LlmError(f"tools[{index}] must be a mapping with 'name', 'description' and 'parameters'")
     name = tool.get("name")
@@ -621,19 +432,16 @@ def _wire_tool(tool: Mapping[str, Any], index: int, kind: str) -> dict[str, Any]
     parameters = tool.get("parameters")
     if not isinstance(parameters, Mapping):
         raise LlmError(f"tools[{index}].parameters must be a JSON Schema object")
-    schema = _plain(parameters)
-    if kind == "openai":
-        return {
-            "type": "function",
-            "function": {"name": name, "description": description, "parameters": schema},
-        }
-    return {"name": name, "description": description, "input_schema": schema}
+    return {
+        "type": "function",
+        "function": {"name": name, "description": description, "parameters": _plain(parameters)},
+    }
 
 
-def _add_tools(body: dict[str, Any], tools: list[dict[str, Any]], tool_choice: Any) -> None:
+def _add_tools(body: dict[str, Any], tools: list[dict[str, Any]]) -> None:
     if tools:
         body["tools"] = tools
-        body["tool_choice"] = tool_choice
+        body["tool_choice"] = "auto"
 
 
 def _quote_raw(value: Any) -> str:
@@ -674,7 +482,7 @@ def _call_id(value: Any) -> str:
     return "" if value is None else str(value)
 
 
-def _openai_tool_turn(data: Mapping[str, Any], url: str) -> ToolTurn:
+def _tool_turn(data: Mapping[str, Any], url: str) -> ToolTurn:
     try:
         message = data["choices"][0]["message"]
     except (KeyError, IndexError, TypeError) as exc:
@@ -725,40 +533,6 @@ def _openai_tool_turn(data: Mapping[str, Any], url: str) -> ToolTurn:
     return ToolTurn(text=text, calls=tuple(calls), message=wire)
 
 
-def _anthropic_tool_turn(data: Mapping[str, Any], url: str) -> ToolTurn:
-    blocks = _anthropic_blocks(data, url)
-    parts: list[str] = []
-    calls: list[ToolCall] = []
-    for block in blocks:
-        if not isinstance(block, Mapping):
-            continue
-        kind = block.get("type")
-        if kind == "text":
-            if isinstance(block.get("text"), str):
-                parts.append(block["text"])
-        elif kind == "tool_use":
-            name = block.get("name")
-            if not isinstance(name, str) or not name:
-                raise LlmError(
-                    f"the response from {url} has a tool_use block without a name; "
-                    f"server said: {_snippet(json.dumps(data))}"
-                )
-            raw = block.get("input")
-            if not isinstance(raw, Mapping):
-                raise LlmError(
-                    f"the arguments for tool {name!r} from {url} are not a JSON object; "
-                    f"the model sent: {_quote_raw(raw)}"
-                )
-            calls.append(
-                ToolCall(id=_call_id(block.get("id")), name=name, arguments=_plain(dict(raw)))
-            )
-    return ToolTurn(
-        text="".join(parts),
-        calls=tuple(calls),
-        message={"role": "assistant", "content": _plain(blocks)},
-    )
-
-
 def _dumps_result(result: Any) -> str:
     try:
         return json.dumps(_plain(result), ensure_ascii=False, default=str)
@@ -766,7 +540,7 @@ def _dumps_result(result: Any) -> str:
         raise LlmError(f"a tool result could not be encoded as JSON: {exc}") from exc
 
 
-def _apply_openai_fallbacks(body: str, tuning: _OpenAiTuning, *, has_schema: bool) -> bool:
+def _apply_fallbacks(body: str, tuning: _Tuning) -> bool:
     """Flip every fallback the 400 body asks for that has not been applied yet."""
     text = body.lower().replace("max_completion_tokens", "")
     changed = False
@@ -776,80 +550,7 @@ def _apply_openai_fallbacks(body: str, tuning: _OpenAiTuning, *, has_schema: boo
     if "temperature" in text and not tuning.drop_temperature:
         tuning.drop_temperature = True
         changed = True
-    if has_schema and "response_format" in text and not tuning.json_object:
-        tuning.json_object = True
-        changed = True
     return changed
-
-
-def _openai_text(data: Mapping[str, Any], url: str) -> str:
-    try:
-        content = data["choices"][0]["message"]["content"]
-    except (KeyError, IndexError, TypeError) as exc:
-        raise LlmError(
-            f"the response from {url} has no choices[0].message.content ({exc}); "
-            f"server said: {_snippet(json.dumps(data))}"
-        ) from exc
-    text = _content_text(content)
-    if not text.strip():
-        raise LlmError(
-            f"the model returned an empty answer; server said: {_snippet(json.dumps(data))}"
-        )
-    return text
-
-
-def _anthropic_blocks(data: Mapping[str, Any], url: str) -> list[Any]:
-    blocks = data.get("content")
-    if not isinstance(blocks, list):
-        raise LlmError(
-            f"the response from {url} has no content list; server said: "
-            f"{_snippet(json.dumps(data))}"
-        )
-    return blocks
-
-
-def _anthropic_text(data: Mapping[str, Any], url: str) -> str:
-    blocks = _anthropic_blocks(data, url)
-    text = "".join(
-        block["text"]
-        for block in blocks
-        if isinstance(block, Mapping)
-        and block.get("type") == "text"
-        and isinstance(block.get("text"), str)
-    )
-    if not text.strip():
-        raise LlmError(
-            f"the model returned an empty answer; server said: {_snippet(json.dumps(data))}"
-        )
-    return text
-
-
-def _anthropic_tool_input(data: Mapping[str, Any], url: str) -> Any:
-    blocks = _anthropic_blocks(data, url)
-    for block in blocks:
-        if isinstance(block, Mapping) and block.get("type") == "tool_use" and "input" in block:
-            return block["input"]
-    raise LlmError(
-        f"the response from {url} has no tool_use block; "
-        f"server said: {_snippet(json.dumps(data))}"
-    )
-
-
-def _decode_and_validate(raw: str, schema: Mapping[str, Any]) -> tuple[Any, list[str]]:
-    try:
-        value = _parse_json_answer(raw)
-    except ValueError as exc:
-        return None, [f"the answer is not valid JSON ({exc})"]
-    return value, validate(value, schema)
-
-
-def _repair_instruction(problems: Sequence[str]) -> str:
-    listed = "\n".join(f"- {problem}" for problem in problems)
-    return (
-        "Your previous answer was rejected because it does not satisfy the required JSON schema:\n"
-        f"{listed}\n\n"
-        "Send the corrected JSON object only, with every problem fixed. No prose, no code fences."
-    )
 
 
 # -- JSON Schema subset -----------------------------------------------------

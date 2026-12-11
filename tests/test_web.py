@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import threading
 import time
 import urllib.error
@@ -13,13 +14,20 @@ from typing import Any, Callable, Iterator
 
 import pytest
 
-from craftwright import flighttools, missions, web
+from craftwright import flighttools, missions, settings, web
+from craftwright.llm import Model
 from conftest import CHUTE, Broken, FakeGame, FakeVessel, Scripted, plan_for
 
 Install = Callable[[], Path]
 
 FLIGHT = [("status", {}), ("set_throttle", {"value": 1}), ("stage", {}), ("wait", {"seconds": 2}),
           ("set_throttle", {"value": 0}), ("end_flight", {"reason": "orbit reached"})]
+MODELS = [
+    Model(id="deepseek/deepseek-v4.1-flash", name="DeepSeek V4.1 Flash", popular=True, context=1048576,
+          input_price=0.3165, output_price=1.266, usable=True),
+    Model(id="a/no-tools", name="No Tools", popular=False, context=0, input_price=None, output_price=None,
+          usable=False, reason="no tool calling"),
+]
 
 
 @pytest.fixture()
@@ -88,8 +96,9 @@ def _ksp_folder(tmp_path: Path) -> Path:
 def _app(ksp_data: Path, tmp_path: Path, plan: list[tuple[str, dict[str, Any]]] | None = None,
          client: Scripted | None = None, **over: Any) -> web.App:
     """An app whose LLM is scripted with ``plan`` (the CHUTE design by default)."""
-    return web.App(web.Paths(ksp_data, tmp_path / "out"),
-                   client=client or Scripted(plan_for(CHUTE) if plan is None else plan), **over)
+    return web.App(web.Paths(ksp_data, tmp_path / "out"), settings.Store(tmp_path / "home"),
+                   client=client or Scripted(plan_for(CHUTE) if plan is None else plan),
+                   model_list=lambda: MODELS, **over)
 
 
 def _flight_app(ksp_data: Path, tmp_path: Path, game: FakeGame, *,
@@ -109,7 +118,8 @@ def test_the_page_and_the_mission_listing(ksp_data: Path, tmp_path: Path, serve:
     status, body = _get(base + "/")
     assert status == 200
     for marker in (b'id="mission"', b'id="crew"', b'id="go"', b'id="log"', b'id="staging"', b'id="fly"',
-                   b'id="flypad"', b'id="stop"', b"/api/job", b"/api/flight", b"/api/stop"):
+                   b'id="flypad"', b'id="stop"', b'id="model"', b'id="key"', b'type="password"',
+                   b"/api/job", b"/api/flight", b"/api/stop", b"/api/settings", b"/api/models"):
         assert marker in body
 
     status, body = _get(base + "/api/missions")
@@ -117,8 +127,54 @@ def test_the_page_and_the_mission_listing(ksp_data: Path, tmp_path: Path, serve:
     assert status == 200
     assert [m["id"] for m in data["missions"]] == [m.id for m in missions.menu()]
     assert data["missions"][0]["crew"] == [0, 1, 3]
-    assert data["defaults"] == {"mission": "hop", "ksp": "", "save": "default"}
+    assert data["default_mission"] == "hop"
     assert _get(base + "/nope")[0] == 404
+
+
+# ---- LLM settings -----------------------------------------------------------------------------
+
+
+def test_the_settings_and_the_model_list(ksp_data: Path, tmp_path: Path, serve: Callable[[web.App], str]) -> None:
+    base = serve(_app(ksp_data, tmp_path))
+    status, body = _get(base + "/api/settings")
+    assert status == 200
+    assert json.loads(body) == {
+        "model": settings.DEFAULT_MODEL, "ksp": "", "save": "default", "has_key": False,
+        "key_file": str(tmp_path / "home" / "ppq-key.txt"),
+    }
+
+    status, body = _get(base + "/api/models")
+    models = json.loads(body)["models"]
+    assert status == 200
+    assert [(m["id"], m["usable"], m["reason"]) for m in models] == [
+        ("deepseek/deepseek-v4.1-flash", True, ""), ("a/no-tools", False, "no tool calling"),
+    ]
+
+
+def test_saving_the_settings_stores_the_key_and_never_returns_it(
+    ksp_data: Path, tmp_path: Path, serve: Callable[[web.App], str]
+) -> None:
+    base = serve(_app(ksp_data, tmp_path))
+    key_file = tmp_path / "home" / "ppq-key.txt"
+
+    status, data = _post(base + "/api/settings",
+                         {"model": "a/no-tools", "key": " sk-secret ", "ksp": "C:\\KSP", "save": "career"})
+    assert status == 200 and str(key_file) in data["message"]
+    assert key_file.read_text() == "sk-secret\n"
+    assert json.loads((tmp_path / "home" / "settings.json").read_text()) == {
+        "model": "a/no-tools", "ksp": "C:\\KSP", "save": "career"}
+
+    status, body = _get(base + "/api/settings")
+    assert status == 200 and "sk-secret" not in body.decode()
+    assert json.loads(body)["has_key"] is True
+    assert (json.loads(body)["model"], json.loads(body)["ksp"], json.loads(body)["save"]) == \
+        ("a/no-tools", "C:\\KSP", "career")
+
+    # An empty key field keeps the saved key; a request that is not text changes nothing.
+    assert _post(base + "/api/settings", {"model": "a/no-tools", "key": "", "ksp": "", "save": ""})[0] == 200
+    assert key_file.read_text() == "sk-secret\n"
+    status, data = _post(base + "/api/settings", {"model": 5})
+    assert status == 400 and "must all be text" in data["error"]
 
 
 def test_nothing_has_run_yet(ksp_data: Path, tmp_path: Path, serve: Callable[[web.App], str]) -> None:
@@ -160,7 +216,7 @@ def test_generate_rejects_a_bad_request_before_any_llm_call(
     ksp_data: Path, tmp_path: Path, serve: Callable[[web.App], str]
 ) -> None:
     client = Scripted(plan_for(CHUTE))
-    base = serve(web.App(web.Paths(ksp_data, tmp_path / "out"), client=client))
+    base = serve(web.App(web.Paths(ksp_data, tmp_path / "out"), client=client, model_list=lambda: MODELS))
     for body, expected in (({"mission": "pluto", "crew": 1}, "unknown mission"),
                            ({"mission": "lko_chute", "crew": 2}, "kerbals"),
                            ({"mission": "lko_chute", "crew": "1"}, "whole-number crew"),
@@ -171,13 +227,49 @@ def test_generate_rejects_a_bad_request_before_any_llm_call(
     assert json.loads(_get(base + "/api/job")[1])["state"] == "idle"
 
 
-def test_without_an_llm_nothing_can_be_designed(
+def test_without_a_key_nothing_can_be_designed(
     ksp_data: Path, tmp_path: Path, serve: Callable[[web.App], str]
 ) -> None:
-    base = serve(web.App(web.Paths(ksp_data, tmp_path / "out")))
+    base = serve(web.App(web.Paths(ksp_data, tmp_path / "out"), model_list=lambda: MODELS))  # no key is saved
     status, data = _post(base + "/api/generate", {"mission": "lko_chute", "crew": 1})
-    assert status == 400 and "no LLM is configured" in data["error"]
+    assert status == 400 and "no API key" in data["error"]
+    assert str(tmp_path / "home" / "ppq-key.txt") in data["error"]
     assert json.loads(_get(base + "/api/job")[1])["state"] == "idle"
+
+
+def test_without_any_parts_nothing_can_be_designed(
+    tmp_path: Path, serve: Callable[[web.App], str]
+) -> None:
+    client = Scripted(plan_for(CHUTE))
+    base = serve(web.App(web.Paths(tmp_path / "nowhere", tmp_path / "out"), client=client, model_list=lambda: MODELS))
+    status, data = _post(base + "/api/generate", {"mission": "lko_chute", "crew": 1})
+    assert status == 400 and "the parts list could not be read" in data["error"]
+    assert "set the KSP folder" in data["error"]
+    assert client.requests == []  # the LLM was not asked for anything
+
+
+def test_the_parts_come_from_the_ksp_folder_once_it_is_saved(
+    ksp_data: Path, tmp_path: Path, serve: Callable[[web.App], str]
+) -> None:
+    client = Scripted(plan_for(CHUTE))
+    base = serve(web.App(web.Paths(ksp_data, tmp_path / "out"), client=client, model_list=lambda: MODELS))
+    assert _design(base)["result"]["parts"] == 12  # the copied install
+
+    ksp = _ksp_folder(tmp_path)  # a real KSP folder has the game's own GameData and KSP.log
+    shutil.copytree(ksp_data / "GameData", ksp / "GameData", dirs_exist_ok=True)
+    (ksp / "KSP.log").write_text(
+        "".join(f"PartLoader: Compiling Part 'Squad/Parts/{name}/{name}'\n"
+                for name in ("pod", "shield", "panel", "antenna", "engine1", "tank1")), encoding="utf-8")
+    assert _post(base + "/api/settings", {"model": "", "key": "", "ksp": str(ksp), "save": ""})[0] == 200
+    assert json.loads(_get(base + "/api/settings")[1])["ksp"] == str(ksp)
+
+    # The same design is tried against the KSP folder's parts, where the game's log says the
+    # parachute was never compiled: the design cannot be built there.
+    client.plan.extend(plan_for(CHUTE))  # the first run used up the script
+    assert _post(base + "/api/generate", {"mission": "lko_chute", "crew": 1})[0] == 200
+    job = _wait(base + "/api/job")
+    assert job["state"] == "failed"
+    assert any("analyse refused" in line and "top: no part named 'chute'" in line for line in job["events"])
 
 
 def test_a_design_that_fails_ends_the_job_with_the_error(

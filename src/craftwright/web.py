@@ -15,6 +15,11 @@ What each action does:
   ``/api/flight``. **Fly the pad** does the same for a craft the player has already launched.
 * **Stop** ends the flight at the next turn. Whatever ends a flight, the vessel is left with its
   engine off and SAS holding.
+* **Save** (the LLM section) stores the PPQ API key and the model. The model list is PPQ's own,
+  fetched live; the key goes to a file and is never sent back to the page.
+
+The parts are read from the KSP folder the page is told about (``GameData`` and ``KSP.log`` are
+both there), or from a copied ``ksp-data`` folder when no KSP folder is set.
 
 ``krpc`` is imported only when the game is contacted, so the rest of the app works without it.
 """
@@ -22,19 +27,21 @@ What each action does:
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import signal
 import threading
+import urllib.request
 import webbrowser
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
 
-from . import agent, flighttools, missions, parts
-from .llm import Client, LlmError, Provider
+from . import agent, flighttools, missions, parts, settings
+from .llm import Client, LlmError, Model, list_models
 
 __all__ = ["Paths", "App", "serve"]
 
@@ -84,6 +91,23 @@ PAGE = """<!doctype html>
   </header>
 
   <section>
+    <h2>LLM</h2>
+    <form id="llm">
+      <div class="row">
+        <label style="flex:1 1 320px">Model
+          <select id="model" name="model"></select>
+        </label>
+        <label style="flex:1 1 220px">PPQ API key
+          <input id="key" name="key" type="password" autocomplete="off">
+        </label>
+        <button id="llmSave" type="submit">Save settings</button>
+      </div>
+      <p class="hint" id="llmHint"></p>
+    </form>
+    <div class="status" id="llmStatus" role="status"></div>
+  </section>
+
+  <section>
     <h2>Mission</h2>
     <form id="gen">
       <div class="row">
@@ -131,7 +155,8 @@ PAGE = """<!doctype html>
       <p class="hint">Install copies the craft into the save's Ships\\VAB; the save must be the one loaded in the game.
         Launch and fly installs it, puts it on the pad and lets the LLM fly it. The game needs kRPC running (its
         servers start with the game), “Simulate in Background” on, and “Pause the server when the game pauses”
-        off in the kRPC window. The game is paused while the LLM thinks.</p>
+        off in the kRPC window. The game is paused while the LLM thinks. The parts are read from this folder;
+        press Save settings after changing it.</p>
     </form>
     <div class="status" id="gameStatus" role="status"></div>
     <pre id="flightLog" hidden></pre>
@@ -246,6 +271,63 @@ function startFlight() {
   pollFlight();
 }
 
+const money = (v) => v === null ? null : "$" + (v < 0.1 ? v.toFixed(4) : v < 10 ? v.toFixed(2) : v.toFixed(0));
+
+function fillModels(models, current) {
+  const group = (label, list, disabled) => {
+    const g = document.createElement("optgroup");
+    g.label = label;
+    for (const m of list) {
+      const price = money(m.input_price) && money(m.output_price)
+        ? ` — ${money(m.input_price)} in, ${money(m.output_price)} out per 1M tokens` : " — price varies";
+      const o = new Option(disabled ? `${m.name} (${m.reason})` : m.name + price, m.id);
+      o.disabled = disabled;
+      g.append(o);
+    }
+    return g;
+  };
+  const usable = models.filter((m) => m.usable), other = models.filter((m) => !m.usable);
+  const groups = [];
+  if (usable.length) groups.push(group(`Can design and fly (${usable.length})`, usable, false));
+  if (other.length) groups.push(group(`Cannot be used (${other.length})`, other, true));
+  $("model").replaceChildren(...groups);
+  if (![...$("model").options].some((o) => o.value === current)) {
+    $("model").prepend(new Option(current + " (not in the list now)", current));
+  }
+  $("model").value = current;
+}
+
+async function loadSettings() {
+  const s = await api("/api/settings");
+  $("ksp").value = s.ksp || "";
+  $("save").value = s.save || "default";
+  $("key").placeholder = s.has_key ? "A key is saved" : "sk-...";
+  $("llmHint").textContent = `Picking a model saves it at once. The key is saved in ${s.key_file} and never sent ` +
+    "back to this page; leave the field empty to keep the saved key. Save settings also remembers the KSP folder and the save below, and uses the KSP folder for the parts.";
+  try {
+    fillModels((await api("/api/models")).models, s.model);
+  } catch (err) {
+    fillModels([], s.model);
+    say($("llmStatus"), "The model list could not be loaded: " + err.message, "error");
+  }
+}
+
+async function saveSettings() {
+  $("llmSave").disabled = true;
+  try {
+    const data = await api("/api/settings", { model: $("model").value, key: $("key").value, ksp: $("ksp").value, save: $("save").value });
+    $("key").value = "";
+    $("key").placeholder = "A key is saved";
+    say($("llmStatus"), data.message, "ok");
+  } catch (err) {
+    say($("llmStatus"), err.message, "error");
+  }
+  $("llmSave").disabled = false;
+}
+
+$("llm").addEventListener("submit", (event) => { event.preventDefault(); saveSettings(); });
+$("model").addEventListener("change", () => saveSettings());  // a model picked in the list is the one used from then on
+
 $("mission").addEventListener("change", () => syncMission(window.missions || []));
 
 $("gen").addEventListener("submit", async (event) => {
@@ -296,13 +378,12 @@ $("stop").addEventListener("click", async () => {
 
 (async () => {
   try {
-    const { missions, defaults } = await api("/api/missions");
+    const { missions, default_mission } = await api("/api/missions");
     window.missions = missions;
     for (const m of missions) $("mission").add(new Option(m.title, m.id));
-    $("mission").value = defaults.mission;
-    $("ksp").value = defaults.ksp || "";
-    $("save").value = defaults.save || "default";
+    $("mission").value = default_mission;
     syncMission(missions);
+    try { await loadSettings(); } catch (err) { say($("llmStatus"), err.message, "error"); }
     const job = await api("/api/job");  // a design may already be running from before a reload
     if (job.state === "running") { $("go").disabled = true; say($("genStatus"), "The LLM is designing the craft…"); pollDesign(); }
     const flight = await api("/api/flight");  // and so may a flight
@@ -319,13 +400,23 @@ $("stop").addEventListener("click", async () => {
 
 @dataclass(slots=True)
 class Paths:
-    ksp_data: Path  # the copied install: GameData/ and KSP.log
+    ksp_data: Path  # a copy of the install: GameData/ and KSP.log; used when no KSP folder is set
     out: Path  # where generated craft go
     ksp: Path | None = None  # the real KSP folder, when this machine has it
     save: str = "default"
 
     def with_defaults(self, ksp: str | None, save: str | None) -> Paths:
         return Paths(self.ksp_data, self.out, Path(ksp) if ksp else self.ksp, save or self.save)
+
+
+def parts_folder(paths: Paths) -> Path:
+    """The folder the parts are read from: the KSP folder when one is set, else the copied install."""
+    ksp = paths.ksp
+    if ksp is None:
+        return paths.ksp_data
+    if not (ksp / "GameData" / "Squad").is_dir():
+        raise FileNotFoundError(f"{ksp} does not look like a Kerbal Space Program folder (it has no GameData\\Squad)")
+    return ksp
 
 
 @dataclass(slots=True)
@@ -341,12 +432,15 @@ class _Job:
 class App:
     """What the page's actions do. One instance per server."""
 
-    def __init__(self, paths: Paths, provider: Provider | None = None, *, client: Client | None = None,
-                 session_factory: Callable[[], flighttools.Session] = flighttools.Session) -> None:
+    def __init__(self, paths: Paths, store: settings.Store | None = None, *, client: Client | None = None,
+                 session_factory: Callable[[], flighttools.Session] = flighttools.Session,
+                 model_list: Callable[[], list[Model]] | None = None) -> None:
         self.paths = paths
-        self.provider = provider
-        self.client = client  # a ready-made LLM client; otherwise one is built from the provider
-        self.catalogue = parts.load(paths.ksp_data)
+        self.store = store or settings.Store(settings.default_home())  # the key and the model
+        self.client = client  # a ready-made LLM client (tests pass one); otherwise the store's
+        self._model_list = model_list or (lambda: list_models(settings.PPQ_BASE_URL))
+        self._catalogue: parts.Catalogue | None = None
+        self._catalogue_from: Path | None = None  # the folder the catalogue was read from
         self._session_factory = session_factory  # how the game is contacted; a test passes its own
         self._lock = threading.Lock()
         self._busy = False  # a design or a flight is running
@@ -365,15 +459,46 @@ class App:
                  "crew": list(m.crew_options)}
                 for m in missions.menu()
             ],
-            "defaults": {"mission": missions.menu()[0].id, "ksp": str(self.paths.ksp or ""), "save": self.paths.save},
+            "default_mission": missions.menu()[0].id,
         }
 
+    def get_settings(self) -> dict[str, Any]:
+        """What the page shows in its settings: never the key itself, only whether one is saved."""
+        saved = self.store.load()
+        return {
+            "model": saved.model,
+            "ksp": saved.ksp or str(self.paths.ksp or ""),
+            "save": saved.save or self.paths.save,
+            "has_key": bool(self.store.api_key()),
+            "key_file": str(self.store.key_path),
+        }
+
+    def save_settings(self, model: str, key: str, ksp: str, save: str) -> str:
+        """Remember the model, the KSP folder and the save; replace the key when one was typed."""
+        current = self.store.load()
+        ksp, save = ksp.strip(), save.strip() or "default"
+        self.store.save(settings.Settings(model=model.strip() or current.model, ksp=ksp, save=save))
+        self.paths = Paths(self.paths.ksp_data, self.paths.out, Path(ksp) if ksp else None, save)
+        if key.strip():
+            self.store.set_api_key(key)
+            return f"Saved the key to {self.store.key_path}, and the settings."
+        return "Saved the settings."
+
+    def _parts(self) -> parts.Catalogue:
+        """The catalogue of the current parts folder, read again when the folder changes."""
+        folder = parts_folder(self.paths)
+        if self._catalogue_from != folder:
+            self._catalogue = parts.load(folder)
+            self._catalogue_from = folder
+        assert self._catalogue is not None
+        return self._catalogue
+
+    def models(self) -> dict[str, Any]:
+        """PPQ's current chat models, with what each costs and whether this program can drive it."""
+        return {"models": [asdict(model) for model in self._model_list()]}
+
     def _client(self) -> Client:
-        if self.client is None:
-            if self.provider is None:
-                raise LlmError("no LLM is configured; set CRAFTWRIGHT_LLM_MODEL and the provider's key")
-            self.client = Client(self.provider)
-        return self.client
+        return self.client if self.client is not None else self.store.client()
 
     def _begin(self, what: str) -> None:
         """Claim the one run this app allows at a time, or say what is in the way."""
@@ -386,21 +511,27 @@ class App:
 
     def generate(self, mission_id: str, crew: int) -> None:
         """Start a design run in the background; :meth:`job` reports how it goes."""
-        client = self._client()
         agent.check(mission_id, crew)
+        try:
+            catalogue = self._parts()
+        except FileNotFoundError as exc:
+            raise ValueError(f"the parts list could not be read ({exc}); set the KSP folder in the Game section") from exc
+        client = self._client()
         self._begin("starting another")
         with self._lock:
             self._design = job = _Job()
-        threading.Thread(target=self._design_in_background, args=(job, mission_id, crew, client), daemon=True).start()
+        threading.Thread(target=self._design_in_background, args=(job, mission_id, crew, client, catalogue),
+                         daemon=True).start()
 
-    def _design_in_background(self, job: _Job, mission_id: str, crew: int, client: Client) -> None:
+    def _design_in_background(self, job: _Job, mission_id: str, crew: int, client: Client,
+                              catalogue: parts.Catalogue) -> None:
         def note(text: str) -> None:
             with self._lock:
                 job.events.append(text)
 
         try:
             self.paths.out.mkdir(parents=True, exist_ok=True)
-            session = agent.run(mission_id, crew, self.catalogue, client, self.paths.out, on_event=note)
+            session = agent.run(mission_id, crew, catalogue, client, self.paths.out, on_event=note)
         except Exception as exc:  # the job must end in a state the page can show, whatever went wrong
             with self._lock:
                 job.state = "failed"
@@ -602,16 +733,25 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
-        if path == "/":
-            self._send(HTTPStatus.OK, PAGE.encode("utf-8"), "text/html; charset=utf-8")
-        elif path == "/api/missions":
-            self._json(HTTPStatus.OK, self.app.missions())
-        elif path == "/api/job":
-            self._json(HTTPStatus.OK, self.app.job())
-        elif path == "/api/flight":
-            self._json(HTTPStatus.OK, self.app.flight())
-        else:
-            self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+        try:
+            if path == "/":
+                self._send(HTTPStatus.OK, PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            elif path == "/api/missions":
+                self._json(HTTPStatus.OK, self.app.missions())
+            elif path == "/api/settings":
+                self._json(HTTPStatus.OK, self.app.get_settings())
+            elif path == "/api/models":
+                self._json(HTTPStatus.OK, self.app.models())
+            elif path == "/api/job":
+                self._json(HTTPStatus.OK, self.app.job())
+            elif path == "/api/flight":
+                self._json(HTTPStatus.OK, self.app.flight())
+            else:
+                self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+        except (ValueError, LlmError, settings.SettingsError) as exc:  # the page shows these
+            self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except Exception as exc:  # a bug: say so rather than dropping the connection
+            self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
@@ -635,6 +775,11 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, {"message": self.app.launch(body.get("ksp"), body.get("save"))})
             elif path == "/api/fly":
                 self._json(HTTPStatus.OK, {"message": self.app.fly()})
+            elif path == "/api/settings":
+                fields = {name: body.get(name, "") for name in ("model", "key", "ksp", "save")}
+                if any(not isinstance(value, str) for value in fields.values()):
+                    raise ValueError("the model, key, KSP folder and save must all be text")
+                self._json(HTTPStatus.OK, {"message": self.app.save_settings(**fields)})
             elif path == "/api/stop":
                 self._json(HTTPStatus.OK, {"stopping": self.app.stop_flight()})
             else:
@@ -645,11 +790,38 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(exc).__name__}: {exc}"})
 
 
+class _Server(ThreadingHTTPServer):
+    # On Windows SO_REUSEADDR lets a second process bind a port that is already served, and which
+    # of the two gets each connection is undefined. It is only needed for TIME_WAIT on Unix.
+    allow_reuse_address = os.name != "nt"
+
+
+def _is_this_program(url: str) -> bool:
+    """Whether a craftwright page is already being served at ``url``."""
+    try:
+        with urllib.request.urlopen(url + "api/missions", timeout=2) as response:
+            return isinstance(json.loads(response.read()).get("missions"), list)
+    except Exception:  # nothing answers, or it is not this program
+        return False
+
+
 def serve(app: App, *, port: int = 8765, open_browser: bool = True) -> None:
-    """Serve the app on ``127.0.0.1:port`` until interrupted."""
+    """Serve the app on ``127.0.0.1:port`` until interrupted.
+
+    When this program is already being served on that port, the browser is pointed at it and
+    this call returns: a second double-click on the executable opens the page again.
+    """
     handler = type("_BoundHandler", (_Handler,), {"app": app})
-    server = ThreadingHTTPServer(("127.0.0.1", port), handler)
     url = f"http://127.0.0.1:{port}/"
+    try:
+        server = _Server(("127.0.0.1", port), handler)
+    except OSError as exc:
+        if not _is_this_program(url):
+            raise OSError(f"port {port} is in use ({exc}) and this program is not serving it") from exc
+        print(f"craftwright is already running at {url}", flush=True)
+        if open_browser:
+            webbrowser.open(url)
+        return
     print(f"craftwright is at {url}  (Ctrl+C to stop)", flush=True)
     if open_browser:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()

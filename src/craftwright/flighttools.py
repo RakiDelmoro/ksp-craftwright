@@ -314,7 +314,7 @@ class Session:
             try:
                 self._conn = self._connect()
             except ImportError as exc:
-                raise FlightError("the krpc package is not installed: pip install 'ksp-craftwright[launcher]'") from exc
+                raise FlightError("the kRPC client is missing from this installation (the krpc package could not be imported)") from exc
             except Exception as exc:
                 raise FlightError(
                     f"could not connect to KSP over kRPC ({exc}); start the kRPC server in the game "

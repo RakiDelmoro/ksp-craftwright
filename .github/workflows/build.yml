@@ -1,0 +1,46 @@
+name: Windows executable
+
+# A tag named v* builds craftwright.exe and attaches it to a GitHub release.
+# "Run workflow" on the Actions tab builds it without publishing.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write  # to create the release; nothing else
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the kRPC client and PyInstaller
+        run: python -m pip install --disable-pip-version-check krpc==0.8.0 pyinstaller==6.22.3
+
+      - name: Build craftwright.exe
+        run: pyinstaller craftwright.spec --noconfirm
+
+      - name: Check that the executable starts
+        run: dist\craftwright.exe missions
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: craftwright-exe
+          path: dist/craftwright.exe
+          if-no-files-found: error
+
+      - name: Attach the executable to the release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "${{ github.ref_name }}" dist/craftwright.exe
+          --title "craftwright ${{ github.ref_name }}"
+          --notes "Download craftwright.exe, put it in its own folder and double-click it. It opens
+          the program in your browser. The PPQ API key you paste into the page is saved next to the
+          executable."

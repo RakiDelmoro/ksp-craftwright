@@ -18,34 +18,35 @@ flights either; whether the rocket completes the mission is for you to see in th
 |---|---|
 | Kerbal Space Program 1.12.5 | Tested against 1.12.5.3190, stock. |
 | [kRPC 0.8.0](https://github.com/krpc/krpc/releases/download/v0.8.0/krpc-0.8.0.zip) | Lets this program launch the craft and fly it. Unzip into the KSP folder. kOS is not needed. |
-| Python 3.11+ | The program itself. |
-| An LLM | Any OpenAI-compatible endpoint (OpenAI, Ollama, LM Studio, vLLM, OpenRouter, Groq, DeepSeek) or Anthropic. The model must support tool calling. |
+| `craftwright.exe`, or Python 3.11+ | The program itself. The executable is built by GitHub Actions (`.github/workflows/build.yml`) when a `v*` tag is pushed. |
+| A [PPQ](https://ppq.ai) API key | The LLM runs on PPQ's models. The page lists every model PPQ serves and marks the ones that can design and fly. |
 
 ## Set up
 
+With the executable (once a tag has been pushed and the workflow has built it): download
+`craftwright.exe` from the GitHub release, put it in its own folder and double-click it. It
+opens the page in your browser; nothing is installed.
+
+From source:
+
 ```bash
 pip install -e '.[launcher]'      # launcher = the krpc client, which the flight needs
-craftwright catalogue             # reads ksp-data/ and writes out/catalogue.json
+craftwright serve
 ```
 
-`ksp-data/` is a copy of the parts your game loads. Copy it from the KSP folder, keeping the
-structure:
+In the page, fill in the **KSP folder** in the Game section and press **Save settings**. The
+parts are read from that folder: its `GameData` and its `KSP.log`, which the game writes.
+`KSP.log` decides which parts are loadable: the 64 parts under `Squad/zDeprecated` are never
+compiled, and a craft that names one loads with a hole in it.
+
+On a machine without the game, copy the install into `ksp-data/` beside the program instead,
+keeping the structure:
 
 ```
 ksp-data/
   GameData/**/*.cfg     every .cfg under GameData (not the .dll, .mu or .dds files)
   KSP.log               from the install root
 ```
-
-On Windows, from the KSP folder:
-
-```powershell
-robocopy "$Ksp\GameData" "$Dst\ksp-data\GameData" *.cfg /S /XD PluginData /NFL /NDL /NJH /NJS
-Copy-Item "$Ksp\KSP.log" "$Dst\ksp-data"
-```
-
-`KSP.log` decides which parts are loadable: the 64 parts under `Squad/zDeprecated` are never
-compiled, and a craft that names one loads with a hole in it.
 
 In the game, with a save loaded:
 
@@ -60,12 +61,21 @@ In the game, with a save loaded:
 
 ## Configure the LLM
 
-```bash
-export CRAFTWRIGHT_LLM_PROVIDER=openai        # or anthropic
-export CRAFTWRIGHT_LLM_MODEL=gpt-4.1          # required; there is no default
-export OPENAI_API_KEY=sk-...                  # or CRAFTWRIGHT_LLM_API_KEY
-export CRAFTWRIGHT_LLM_BASE_URL=http://localhost:11434/v1   # for a local endpoint
-```
+The program talks to [PPQ](https://ppq.ai), which serves models from many vendors over one
+OpenAI-compatible API. Two files beside the program hold what it needs:
+
+| File | Holds |
+|---|---|
+| `ppq-key.txt` | Your PPQ API key, and nothing else. Never committed, never sent back to the page. |
+| `settings.json` | The model, the KSP folder and the save. |
+
+`craftwright serve` opens the page. Its **LLM** section lists every chat model PPQ serves, with
+what each costs per million tokens. Models this program cannot drive (no tool calling) are shown
+but cannot be picked. Choose a model, paste the key and press **Save settings**; picking a model
+saves it at once.
+
+The key is read when a design or a flight starts. It is sent only to `https://api.ppq.ai`, and it
+is removed from any error text the program shows.
 
 ## Use it
 
@@ -73,7 +83,9 @@ export CRAFTWRIGHT_LLM_BASE_URL=http://localhost:11434/v1   # for a local endpoi
 craftwright serve                # the web page on http://127.0.0.1:8765/
 ```
 
-The page has these actions:
+The executable does the same when it is started without arguments.
+
+The page's **LLM** section at the top chooses the model and holds the API key. Its other actions:
 
 1. **Generate craft**: the LLM designs the craft. The log shows every tool call it makes. It
    writes `out/<name>.craft`.
@@ -161,9 +173,10 @@ radius (within 3 cm for most parts on a cylinder); leg length is not modelled, s
 lander stands on its legs in the VAB; whether a `PART` block with no module state launches has
 not been tested.
 
-Nothing here has run against a real LLM or a running game. The kRPC calls were written from the
-kRPC 0.8.0 source and client, and the tests run against a fake game. Whether a flight reaches
-orbit is for the game to show.
+The design loop has run against a real model (PPQ, `deepseek/deepseek-v4.1-flash`) and wrote a
+craft file. No flight has run against a real game: the kRPC calls were written from the kRPC
+0.8.0 source and client, and the tests run against a fake game. Whether a flight reaches orbit is
+for the game to show.
 
 ## Development
 
@@ -171,6 +184,10 @@ orbit is for the game to show.
 pip install -e '.[dev]'
 pytest
 ```
+
+The Windows executable is built by `.github/workflows/build.yml` on a `v*` tag. To check the
+build recipe on Linux: `pip install krpc==0.8.0 pyinstaller==6.22.3`, then
+`pyinstaller craftwright.spec`.
 
 The tests run against a synthetic install written as real part configs, a scripted LLM and a fake
 game (`tests/conftest.py`), so they need neither a game folder nor a network.

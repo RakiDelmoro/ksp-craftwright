@@ -13,9 +13,6 @@ from conftest import LANDER
 
 Install = Callable[[], Path]
 
-_NO_LLM = ("CRAFTWRIGHT_LLM_MODEL", "CRAFTWRIGHT_LLM_PROVIDER", "CRAFTWRIGHT_LLM_BASE_URL",
-           "CRAFTWRIGHT_LLM_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY")
-
 
 def test_missions_lists_every_preset(capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["missions"]) == 0
@@ -51,31 +48,40 @@ def test_check_passes_a_built_craft_and_fails_a_broken_one(
     assert "unknown part 'ghost'" in capsys.readouterr().out
 
 
-def test_design_without_an_llm_is_an_error(
-    install: Install, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+def test_design_without_a_key_is_an_error(
+    install: Install, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    for name in _NO_LLM:
-        monkeypatch.delenv(name, raising=False)
     assert cli.main(["--ksp-data", str(install()), "--out", str(tmp_path / "out"), "design", "lko"]) == 1
-    assert "error: CRAFTWRIGHT_LLM_MODEL is not set" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "error: no API key" in err
+    assert str(tmp_path / "home" / "ppq-key.txt") in err  # it says where the key belongs
     assert not (tmp_path / "out").exists()
 
 
-def test_design_stops_before_the_llm_when_the_crew_is_wrong(
-    install: Install, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+def test_design_stops_before_the_key_when_the_crew_is_wrong(
+    install: Install, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv("CRAFTWRIGHT_LLM_MODEL", "stub-model")  # the check comes before the first request
     args = ["--ksp-data", str(install()), "--out", str(tmp_path / "out"), "design", "lko", "--crew", "2"]
     assert cli.main(args) == 1
     assert "error: Low Kerbin orbit takes 0 or 1 or 3 kerbals, not 2" in capsys.readouterr().err
 
 
-def test_design_needs_a_parts_list(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("CRAFTWRIGHT_LLM_MODEL", "stub-model")
+def test_design_needs_a_parts_list(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["--ksp-data", str(tmp_path / "nowhere"), "--out", str(tmp_path / "out"), "design", "lko"]) == 1
     err = capsys.readouterr().err  # read once: a second read returns nothing
     assert "error: " in err and "GameData is not a directory" in err
     assert not (tmp_path / "out").exists()
+
+
+def test_a_broken_settings_file_stops_the_command(
+    install: Install, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "settings.json").write_text("{not json", encoding="utf-8")
+    assert cli.main(["--home", str(home), "--ksp-data", str(install()), "catalogue"]) == 1
+    err = capsys.readouterr().err
+    assert "error: " in err and str(home / "settings.json") in err
 
 
 def test_design_rejects_an_unknown_mission(capsys: pytest.CaptureFixture[str]) -> None:

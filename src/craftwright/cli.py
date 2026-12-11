@@ -7,25 +7,38 @@ import os
 import sys
 from pathlib import Path
 
-from . import agent, craft as craftmod, missions, parts, web
-from .llm import Client, LlmError, Provider
+from . import agent, craft as craftmod, missions, parts, settings, web
+from .llm import LlmError
 
 __all__ = ["main"]
 
 
+def _store(args: argparse.Namespace) -> settings.Store:
+    return settings.Store(Path(args.home))
+
+
 def _paths(args: argparse.Namespace) -> web.Paths:
-    ksp = getattr(args, "ksp", None) or os.environ.get("CRAFTWRIGHT_KSP")
-    save = getattr(args, "save", None) or os.environ.get("CRAFTWRIGHT_SAVE") or "default"
+    saved = _store(args).load()
+    ksp = getattr(args, "ksp", None) or os.environ.get("CRAFTWRIGHT_KSP") or saved.ksp
+    save = getattr(args, "save", None) or os.environ.get("CRAFTWRIGHT_SAVE") or saved.save
     return web.Paths(Path(args.ksp_data), Path(args.out), Path(ksp) if ksp else None, save)
 
 
-def _provider() -> Provider:
-    return Provider.from_env()
+def _catalogue(args: argparse.Namespace) -> parts.Catalogue:
+    """The parts the page would use: the KSP folder's when one is set, else the copied install."""
+    paths = _paths(args)
+    try:
+        return parts.load(web.parts_folder(paths))
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"{exc}; set the KSP folder (--ksp or CRAFTWRIGHT_KSP, or the page's Save settings) "
+            f"or put a copy of the install in {paths.ksp_data}"
+        ) from exc
 
 
 def _cmd_catalogue(args: argparse.Namespace) -> int:
     paths = _paths(args)
-    cat = parts.load(paths.ksp_data)
+    cat = _catalogue(args)
     paths.out.mkdir(parents=True, exist_ok=True)
     target = paths.out / "catalogue.json"
     cat.save(target)
@@ -45,9 +58,9 @@ def _cmd_missions(args: argparse.Namespace) -> int:
 
 def _cmd_design(args: argparse.Namespace) -> int:
     paths = _paths(args)
-    cat = parts.load(paths.ksp_data)
+    cat = _catalogue(args)
     agent.check(args.mission, args.crew)  # before anything is created or asked
-    client = Client(_provider())
+    client = _store(args).client()
     paths.out.mkdir(parents=True, exist_ok=True)
     session = agent.run(
         args.mission, args.crew, cat, client, paths.out,
@@ -59,8 +72,7 @@ def _cmd_design(args: argparse.Namespace) -> int:
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
-    paths = _paths(args)
-    cat = parts.load(paths.ksp_data)
+    cat = _catalogue(args)
     c = craftmod.read(Path(args.file).read_text(encoding="utf-8-sig", errors="replace"))
     problems = craftmod.check(c, cat)
     print(f"{c.name}: {len(c.parts)} parts, {c.stage_count()} stages")
@@ -70,20 +82,22 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
-    paths = _paths(args)
-    provider = None
     try:
-        provider = _provider()
-    except LlmError as exc:
-        print(f"warning: {exc}; the page cannot design anything until it is set", file=sys.stderr)
-    web.serve(web.App(paths, provider), port=args.port, open_browser=not args.no_browser)
+        web.serve(web.App(_paths(args), _store(args)), port=args.port, open_browser=not args.no_browser)
+    except OSError as exc:  # the port is taken by something else
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
+    home = settings.default_home()  # beside the executable, or the current folder from source
     parser = argparse.ArgumentParser(prog="craftwright", description=__doc__.splitlines()[0])
-    parser.add_argument("--ksp-data", default="ksp-data", help="the copied install (GameData/ and KSP.log)")
-    parser.add_argument("--out", default="out", help="where generated files go")
+    parser.add_argument("--ksp-data", default=str(home / "ksp-data"),
+                        help="a copy of the install (GameData/ and KSP.log), used when no KSP folder is set")
+    parser.add_argument("--out", default=str(home / "out"), help="where generated files go")
+    parser.add_argument("--home", default=str(home),
+                        help=f"where {settings.SETTINGS_FILE} and {settings.KEY_FILE} live")
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("catalogue", help="read the install and write out/catalogue.json").set_defaults(run=_cmd_catalogue)
@@ -112,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return int(args.run(args))
-    except (agent.AgentError, craftmod.CraftError, LlmError, FileNotFoundError) as exc:
+    except (agent.AgentError, craftmod.CraftError, LlmError, settings.SettingsError, FileNotFoundError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
