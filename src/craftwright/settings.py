@@ -34,7 +34,7 @@ PPQ_BASE_URL = "https://api.ppq.ai/v1"
 SETTINGS_FILE = "settings.json"
 KEY_FILE = "ppq-key.txt"
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash"
-_FIELDS = ("model", "ksp", "save")
+_FIELDS = ("model", "ksp", "save", "krpc")
 
 
 class SettingsError(ValueError):
@@ -48,6 +48,7 @@ class Settings:
     model: str = DEFAULT_MODEL
     ksp: str = ""  # the KSP folder; empty until the page is told
     save: str = "default"
+    krpc: str = ""  # the kRPC server (address or address:port); empty is kRPC's own default
 
 
 def default_home() -> Path:

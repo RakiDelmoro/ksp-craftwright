@@ -29,9 +29,10 @@ __all__ = ["AgentError", "DesignSession", "FlightSession", "check", "run", "fly"
 MAX_TURNS = 60  # design: LLM turns; one tool call per turn is usual, so ~50 design steps
 MAX_FLIGHT_TURNS = 200  # flight: LLM turns; a launch to orbit takes a few dozen
 MAX_TOOL_ERRORS = 8  # a tool call the LLM got wrong this many times ends the session
-MAX_NUDGES = 2  # how often to ask a model that answered in plain text to carry on with tools
+MAX_NUDGES = 6  # how many prose answers in a row are re-asked before giving up
 FLIGHT_CONTEXT_TURNS = 16  # flight: the latest turns the LLM is shown; the brief is always shown
-_NUDGE = "You did not call a tool. If the work is done, call finish; otherwise make the next tool call."
+_NUDGE = ("You did not call a tool. The craft is not finished: call the next tool now (analyse, "
+          "build, or finish). Do not answer in prose.")
 
 
 class AgentError(ValueError):
@@ -105,6 +106,10 @@ Facts about the game's parts that are easy to get wrong:
 - The delta-v a stage delivers is spent from its own tanks only; everything above it is payload.
 - The arithmetic is in metric units: mass in tonnes, thrust in kilonewtons. A stage with a
   thrust-to-weight ratio of 1.3 carries 1.3 times its own weight in thrust.
+- The launch pad has a height limit and a mass limit. mission_phases gives both and analyse
+  reports how tall the craft would stand and what it would weigh; a craft over either limit is
+  refused. Keep it short and light from the start: fewer or shorter tanks, parts on the surface
+  mounted low rather than on top of the command part, and only the stages the mission needs.
 
 Be decisive. Do not ask questions; the mission and crew are fixed. When a tool returns
 ok=false, do not argue with it: change the design. Keep thinking short: one tool call per turn.
@@ -120,10 +125,11 @@ def _task(mission: missions.Mission, crew: int) -> str:
     )
 
 
-def check(mission: str | missions.Mission, crew: int) -> missions.Mission:
+def check(mission: str | missions.Mission, crew: int, name: str = "") -> missions.Mission:
     """The mission a run would fly, or an :class:`AgentError` saying why it cannot.
 
-    Checked before the first LLM call, so a bad request costs nothing.
+    ``name``, when given, is what the craft is called and what its file is named. Checked before
+    the first LLM call, so a bad request costs nothing.
     """
     try:
         m = missions.preset(mission) if isinstance(mission, str) else mission
@@ -131,6 +137,10 @@ def check(mission: str | missions.Mission, crew: int) -> missions.Mission:
         raise AgentError(str(exc)) from None
     if isinstance(crew, bool) or crew not in m.crew_options:
         raise AgentError(f"{m.title} takes {' or '.join(map(str, m.crew_options))} kerbals, not {crew!r}")
+    if name.strip():
+        problem = designtools.name_problem(name.strip())
+        if problem:
+            raise AgentError(problem)
     return m
 
 
@@ -149,29 +159,35 @@ def run(
     """Let the LLM design a craft for ``mission`` and ``crew`` with the design tools.
 
     Raises :class:`AgentError` when the LLM cannot be reached or never finishes, and before any
-    LLM call when the mission or the crew count is not one the program knows.
+    LLM call when the mission or the crew count is not one the program knows, or ``name`` cannot
+    be a file name. ``name`` is the craft's name and its file's name; empty lets the LLM name it.
     """
-    m = check(mission, crew)
-    bench = designtools.Bench(catalogue, m, crew, out, name=name, seed=seed)
+    m = check(mission, crew, name)
+    bench = designtools.Bench(catalogue, m, crew, out, fixed_name=name.strip(), seed=seed)
     session = DesignSession(m, crew, bench)
     say = on_event or (lambda _text: None)
     messages: list[dict[str, Any]] = [{"role": "user", "content": _task(m, crew)}]
 
+    silent = 0  # how many answers in a row held no tool call
     for _ in range(max_turns):
         try:
-            turn: ToolTurn = client.complete_tools(_SYSTEM, messages, bench.tools, max_tokens=4096, temperature=0.2)
+            turn: ToolTurn = client.complete_tools(_SYSTEM, messages, bench.tools, max_tokens=4096, temperature=0.2,
+                                                   require_tool_call=True)
         except LlmError as exc:
             raise AgentError(f"the LLM did not answer: {exc}") from exc
         session.turns += 1
-        messages.append(turn.message)
         if turn.text:
             say(turn.text)
         if not turn.calls:  # the model answered in plain text
-            if session.finished or session.nudges >= MAX_NUDGES:
+            silent += 1
+            if session.finished or silent > MAX_NUDGES:
                 break
             session.nudges += 1
+            # The prose is not kept in the conversation: fed back as the model's own turn, it
+            # carries on writing prose instead of picking a tool. The nudge says what to do.
             messages.append({"role": "user", "content": _NUDGE})
             continue
+        messages.append(turn.message)
         results: list[Any] = []
         for call in turn.calls:
             try:
@@ -184,12 +200,17 @@ def run(
                 say(_describe(call.name, result))
             session.transcript.append({"tool": call.name, "arguments": call.arguments, "result": result})
             results.append(result)
+        silent = 0
         messages.extend(client.tool_results(turn, results))
         if bench.done:
             break
         if session.tool_errors >= MAX_TOOL_ERRORS:
             raise AgentError(f"the LLM called tools wrongly {session.tool_errors} times; giving up")
     if not session.finished:
+        if silent:
+            raise AgentError(
+                f"the LLM stopped calling tools after {session.turns} turns: its last {silent} "
+                f"answer{'' if silent == 1 else 's'} held no tool call")
         raise AgentError(f"the LLM did not finish the design in {session.turns} turns")
     return session
 
@@ -201,7 +222,8 @@ def _describe(tool: str, result: Any) -> str:
     if tool in ("analyse", "build"):
         if result.get("ok"):
             return (f"{tool}: {result.get('total_delta_v')} m/s against {result.get('mission_delta_v')} m/s needed, "
-                    f"{result.get('part_count')} parts, {result.get('wet_mass_t')} t")
+                    f"{result.get('part_count')} parts, {result.get('wet_mass_t')} t, "
+                    f"about {result.get('height_m')} m tall")
         return f"{tool} refused: " + "; ".join(result.get("problems", []))[:240]
     if tool == "list_parts":
         return f"listed {result.get('count')} {result.get('role')} parts"

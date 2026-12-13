@@ -8,7 +8,8 @@ a = Analysis(
     ["src/craftwright/__main__.py"],
     pathex=["src"],
     binaries=[],
-    datas=[],
+    # The page's 3D craft viewer is read from beside the package at run time.
+    datas=[("src/craftwright/preview.js", "craftwright")],
     # krpc is imported inside a function, so the import graph does not have to find it; naming
     # it here makes sure the kRPC client and its protobuf runtime are in the executable.
     hiddenimports=["krpc", "krpc.schema.KRPC_pb2"],

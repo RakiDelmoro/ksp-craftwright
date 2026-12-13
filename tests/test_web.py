@@ -16,7 +16,7 @@ import pytest
 
 from craftwright import flighttools, missions, settings, web
 from craftwright.llm import Model
-from conftest import CHUTE, Broken, FakeGame, FakeVessel, Scripted, plan_for
+from conftest import CHUTE, LANDER, Broken, FakeGame, FakeVessel, Scripted, plan_for
 
 Install = Callable[[], Path]
 
@@ -139,7 +139,7 @@ def test_the_settings_and_the_model_list(ksp_data: Path, tmp_path: Path, serve: 
     status, body = _get(base + "/api/settings")
     assert status == 200
     assert json.loads(body) == {
-        "model": settings.DEFAULT_MODEL, "ksp": "", "save": "default", "has_key": False,
+        "model": settings.DEFAULT_MODEL, "ksp": "", "save": "default", "krpc": "", "has_key": False,
         "key_file": str(tmp_path / "home" / "ppq-key.txt"),
     }
 
@@ -162,7 +162,7 @@ def test_saving_the_settings_stores_the_key_and_never_returns_it(
     assert status == 200 and str(key_file) in data["message"]
     assert key_file.read_text() == "sk-secret\n"
     assert json.loads((tmp_path / "home" / "settings.json").read_text()) == {
-        "model": "a/no-tools", "ksp": "C:\\KSP", "save": "career"}
+        "model": "a/no-tools", "ksp": "C:\\KSP", "save": "career", "krpc": ""}
 
     status, body = _get(base + "/api/settings")
     assert status == 200 and "sk-secret" not in body.decode()
@@ -180,9 +180,10 @@ def test_saving_the_settings_stores_the_key_and_never_returns_it(
 def test_nothing_has_run_yet(ksp_data: Path, tmp_path: Path, serve: Callable[[web.App], str]) -> None:
     base = serve(_app(ksp_data, tmp_path))
     idle = {"state": "idle", "events": [], "error": "", "result": None}
-    assert json.loads(_get(base + "/api/job")[1]) == idle
+    assert json.loads(_get(base + "/api/job")[1]) == {**idle, "request": None}
     assert json.loads(_get(base + "/api/flight")[1]) == idle
     assert _post(base + "/api/stop", {}) == (200, {"stopping": False})
+    assert _post(base + "/api/retry", {}) == (400, {"error": "there is no design to retry yet"})
 
 
 # ---- Generate ---------------------------------------------------------------------------------
@@ -220,11 +221,28 @@ def test_generate_rejects_a_bad_request_before_any_llm_call(
     for body, expected in (({"mission": "pluto", "crew": 1}, "unknown mission"),
                            ({"mission": "lko_chute", "crew": 2}, "kerbals"),
                            ({"mission": "lko_chute", "crew": "1"}, "whole-number crew"),
-                           ({"mission": 5, "crew": 1}, "whole-number crew")):
+                           ({"mission": 5, "crew": 1}, "whole-number crew"),
+                           ({"mission": "lko_chute", "crew": 1, "name": "a/b"}, "cannot be used"),
+                           ({"mission": "lko_chute", "crew": 1, "name": 5}, "craft name")):
         status, data = _post(base + "/api/generate", body)
         assert status == 400 and expected in data["error"], body
     assert client.requests == []
     assert json.loads(_get(base + "/api/job")[1])["state"] == "idle"
+
+
+def test_the_craft_name_given_is_the_file_written(
+    ksp_data: Path, tmp_path: Path, serve: Callable[[web.App], str]
+) -> None:
+    base = serve(_app(ksp_data, tmp_path))  # the script asks for the craft to be called "Test Rocket"
+    assert _post(base + "/api/generate", {"mission": "lko_chute", "crew": 1, "name": "My Orbiter"}) == (
+        200, {"started": True})
+    job = _wait(base + "/api/job")
+    assert job["state"] == "done", job
+
+    craft_path = tmp_path / "out" / "My Orbiter.craft"
+    assert job["result"]["name"] == "My Orbiter" and job["result"]["craft_path"] == str(craft_path)
+    assert craft_path.is_file()
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["My Orbiter.craft"]
 
 
 def test_without_a_key_nothing_can_be_designed(
@@ -245,6 +263,23 @@ def test_without_any_parts_nothing_can_be_designed(
     status, data = _post(base + "/api/generate", {"mission": "lko_chute", "crew": 1})
     assert status == 400 and "the parts list could not be read" in data["error"]
     assert "set the KSP folder" in data["error"]
+    assert client.requests == []  # the LLM was not asked for anything
+
+
+def test_a_ksp_folder_the_program_cannot_open_is_said_so_and_what_to_do(
+    ksp_data: Path, tmp_path: Path, serve: Callable[[web.App], str]
+) -> None:
+    client = Scripted(plan_for(CHUTE))
+    base = serve(_app(ksp_data, tmp_path, client=client))
+    elsewhere = tmp_path / "not-ksp"  # a folder that exists and is not the game
+    elsewhere.mkdir()
+    assert _post(base + "/api/settings", {"model": "", "key": "", "ksp": str(elsewhere), "save": ""})[0] == 200
+
+    status, data = _post(base + "/api/generate", {"mission": "lko_chute", "crew": 1})
+    assert status == 400
+    assert f"this program cannot open the KSP folder {elsewhere}" in data["error"]
+    assert "clear the KSP folder in the Game section" in data["error"]
+    assert str(ksp_data) in data["error"]  # the copied install the parts would be read from
     assert client.requests == []  # the LLM was not asked for anything
 
 
@@ -283,6 +318,55 @@ def test_a_design_that_fails_ends_the_job_with_the_error(
 
     app.client = Scripted(plan_for(CHUTE))  # a failed job can be retried
     assert _design(base)["result"]["name"] == "Test Rocket"
+
+
+def test_retry_designs_again_what_the_failed_run_was_asked_for(
+    ksp_data: Path, tmp_path: Path, serve: Callable[[web.App], str]
+) -> None:
+    app = _app(ksp_data, tmp_path, client=Broken())
+    base = serve(app)
+    # The page is then changed to another mission and crew, and a name typed: Retry does not use them.
+    assert _post(base + "/api/generate", {"mission": "lko_propulsive", "crew": 1, "name": " My Lander "})[0] == 200
+    job = _wait(base + "/api/job")
+    assert job["state"] == "failed" and "connection refused" in job["error"]
+    assert job["request"] == {"mission": "lko_propulsive", "crew": 1, "name": "My Lander"}
+
+    app.client = Scripted(plan_for(LANDER, "Whatever The Model Asked"))
+    assert _post(base + "/api/retry", {}) == (200, {"message": "Designing the craft again."})
+    job = _wait(base + "/api/job")
+    assert job["state"] == "done", job
+    assert job["result"]["name"] == "My Lander"
+    assert (tmp_path / "out" / "My Lander.craft").is_file()
+    assert json.loads(_get(base + "/api/job")[1])["request"]["mission"] == "lko_propulsive"
+
+
+def test_retry_is_refused_while_a_run_is_in_progress(
+    ksp_data: Path, tmp_path: Path, serve: Callable[[web.App], str]
+) -> None:
+    class Blocking(Scripted):
+        """Holds the first LLM call open until the test lets it go."""
+
+        def __init__(self, plan: list[tuple[str, dict[str, Any]]]) -> None:
+            super().__init__(plan)
+            self.started = threading.Event()
+            self.release = threading.Event()
+
+        def complete_tools(self, system, messages, tools, **kwargs):  # type: ignore[no-untyped-def]
+            if not self.requests:
+                self.started.set()
+                assert self.release.wait(10)
+            return super().complete_tools(system, messages, tools, **kwargs)
+
+    client = Blocking(plan_for(CHUTE))
+    base = serve(_app(ksp_data, tmp_path, client=client))
+    assert _post(base + "/api/generate", {"mission": "lko_chute", "crew": 1})[0] == 200
+    assert client.started.wait(10)
+
+    status, data = _post(base + "/api/retry", {})
+    assert status == 400 and data["error"] == \
+        "a design or a flight is already running; wait for it to finish before starting another"
+    client.release.set()
+    assert _wait(base + "/api/job")["state"] == "done"
 
 
 def test_the_result_says_what_the_mission_needs_and_the_craft_lacks(
@@ -351,9 +435,24 @@ def test_install_copies_the_craft_into_a_ksp_folder(
     assert not (ksp / "Ships").exists()  # nothing is written to kOS any more
 
     for body, expected in (({}, "set the KSP folder first"),
-                           ({"ksp": str(tmp_path / "nowhere")}, "does not look like")):
+                           ({"ksp": str(tmp_path / "nowhere")}, "cannot open the KSP folder")):
         status, data = _post(base + "/api/install", body)
         assert status == 400 and expected in data["error"]
+
+
+def test_the_craft_file_is_served_for_the_page_to_write_into_the_game(
+    ksp_data: Path, tmp_path: Path, serve: Callable[[web.App], str]
+) -> None:
+    base = serve(_app(ksp_data, tmp_path))
+    assert _get(base + "/api/craft/download") == (400, b'{"error": "generate a craft first"}')
+
+    job = _design(base)
+    with urllib.request.urlopen(base + "/api/craft/download") as response:
+        assert response.status == 200
+        assert response.headers.get("content-disposition") == 'attachment; filename="Test Rocket.craft"'
+        data = response.read()
+    assert data == Path(job["result"]["craft_path"]).read_bytes()  # what the page writes into the save
+    assert data.startswith(b"ship = Test Rocket\n")
 
 
 # ---- Launch and fly ---------------------------------------------------------------------------
@@ -385,6 +484,30 @@ def test_launch_installs_puts_the_craft_on_the_pad_and_flies_it(
     # The game ran for the two seconds the LLM waited, and every wait reported what it saw.
     assert game.conn.space_center.ut == 1_002.0
     assert not any("did not advance" in line for line in job["events"])
+
+
+def test_launch_puts_on_the_pad_a_craft_the_page_has_written_into_the_game(
+    ksp_data: Path, tmp_path: Path, serve: Callable[[web.App], str]
+) -> None:
+    # The program cannot open the KSP folder; the page wrote the craft into the save itself.
+    game = FakeGame()
+    app, _ = _flight_app(ksp_data, tmp_path, game)
+    base = serve(app)
+    _design(base)
+
+    status, data = _post(base + "/api/launch", {"ksp": "C:\\KSP", "save": "default", "installed": True})
+    assert status == 200 and data["message"] == "Launched Test Rocket from the VAB."
+    assert game.conn.space_center.launched == [("Test Rocket", False)]
+    assert _wait(base + "/api/flight")["result"]["ended"] == "orbit reached"
+
+    # Without that word the program installs first, which it cannot do here; and "installed" is
+    # only what the page says it is, not any truthy value.
+    for body in ({"ksp": "C:\\KSP", "save": "default"}, {"ksp": "C:\\KSP", "save": "default", "installed": "yes"}):
+        status, data = _post(base + "/api/launch", body)
+        assert status == 400 and "cannot open the KSP folder" in data["error"]
+        # No second flight was started: the page still shows the first one's result.
+        assert json.loads(_get(base + "/api/flight")[1])["result"]["ended"] == "orbit reached"
+    assert game.conn.space_center.launched == [("Test Rocket", False)]  # nothing more was launched
 
 
 def test_fly_the_pad_flies_the_craft_that_is_already_in_the_game(

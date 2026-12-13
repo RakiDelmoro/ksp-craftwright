@@ -13,7 +13,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import pytest
 
-from craftwright import flighttools, settings
+from craftwright import designtools, flighttools, settings
 from craftwright.llm import Client, LlmError, Provider, ToolCall, ToolTurn
 
 STUB = Provider("http://stub.invalid/v1", "scripted-model")
@@ -25,6 +25,13 @@ def own_settings_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr(settings, "default_home", lambda: tmp_path / "home")
 
 
+@pytest.fixture(autouse=True)
+def upgraded_launch_pad(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The synthetic parts are heavy (one tank holds 16 t), so the designs fit an upgraded pad's
+    mass limit. The limit at its first level is tested in test_designtools."""
+    monkeypatch.setattr(designtools, "PAD_MASS_LIMIT", 500.0)
+
+
 class Scripted(Client):
     """An LLM that replays a list of tool calls, one per turn, then answers in plain text.
 
@@ -32,20 +39,28 @@ class Scripted(Client):
     (a flight after a design, say).
     """
 
-    def __init__(self, plan: Iterable[tuple[str, dict[str, Any]]] = (), *, text: str = "I am done.") -> None:
+    def __init__(self, plan: Iterable[tuple[str, dict[str, Any]]] = (), *, text: str = "I am done.",
+                 silent_turns: int = 0) -> None:
         super().__init__(STUB)
         self.plan: list[tuple[str, dict[str, Any]]] = list(plan)
         self.text = text
+        self.silent_turns = silent_turns  # plain-text answers to give before replaying the plan
         self.requests: list[list[dict[str, Any]]] = []  # the messages sent on each turn
         self.systems: list[str] = []
         self.tool_lists: list[list[dict[str, Any]]] = []  # the tools offered on each turn
+        self.requirements: list[bool] = []  # whether each turn required a tool call
 
     def complete_tools(  # type: ignore[no-untyped-def]
-        self, system, messages, tools, *, max_tokens=4096, temperature=0.2
+        self, system, messages, tools, *, max_tokens=4096, temperature=0.2, require_tool_call=False
     ) -> ToolTurn:
         self.systems.append(system)
         self.requests.append([dict(m) for m in messages])
         self.tool_lists.append(list(tools))
+        self.requirements.append(require_tool_call)
+        if self.silent_turns:
+            self.silent_turns -= 1
+            message = {"role": "assistant", "content": "I will answer in prose."}
+            return ToolTurn("I will answer in prose.", (), message)
         if not self.plan:
             return ToolTurn(self.text, (), {"role": "assistant", "content": self.text})
         name, arguments = self.plan.pop(0)
@@ -146,7 +161,7 @@ _PARTS: dict[str, str] = {
     "shield": _stack("shield", mass=0.1, top=0.02, bottom=-0.17, body=_resource("Ablator", 200)),
     "tank1": _stack("tank1", mass=0.5, top=1.0, bottom=-1.0,
                     body=_resource("LiquidFuel", 360) + _resource("Oxidizer", 440)),
-    "tank2": _stack("tank2", mass=2.0, top=2.0, bottom=-2.0, top_size=2, bottom_size=2, bulkhead="size2",
+    "tank2": _stack("tank2", mass=2.0, top=1.5, bottom=-1.5, top_size=2, bottom_size=2, bulkhead="size2",
                     body=_resource("LiquidFuel", 1440) + _resource("Oxidizer", 1760)),
     "engine1": _stack("engine1", mass=0.5, top=0.0, bottom=-1.0, body=_engine(300, 345, 250, gimbal=4)),
     "engine2": _stack("engine2", mass=6.0, top=0.0, bottom=-1.5, top_size=2, bottom_size=2, bulkhead="size2",
@@ -295,8 +310,12 @@ class FakeControl:
             object.__setattr__(self, name, value)
             return
         what, _ = self._values[name]
-        self._rec.set(what, value)
-        self._values[name] = (what, Enum(value) if what == "sas_mode" else value)
+        if what == "sas_mode":
+            # The client sends kRPC's own enum when it is installed and the name when it is not;
+            # the game holds a mode by name either way.
+            value = Enum(getattr(value, "name", value))
+        self._rec.set(what, value.name if what == "sas_mode" else value)
+        self._values[name] = (what, value)
 
     def activate_next_stage(self) -> list[Any]:
         if self._rec.refuse:

@@ -40,6 +40,10 @@ __all__ = [
     "DESIGN_SCHEMA",
     "SIZE",
     "DIAMETER",
+    "PAD_HEIGHT_LIMIT",
+    "PAD_MASS_LIMIT",
+    "height_estimate",
+    "staging_table",
     "node_size",
     "propellant",
     "wet_mass",
@@ -47,11 +51,27 @@ __all__ = [
     "decoupler",
     "isp_for",
     "at_surface_in_air",
+    "name_problem",
 ]
 
 SIZE = {"size0": 0, "size1": 1, "size2": 2, "size3": 3}
 DIAMETER = {0: 0.625, 1: 1.25, 2: 2.5, 3: 3.75}
 _DIAMETER_TO_SIZE = {v: k for k, v in DIAMETER.items()}
+# The launch pad's height limit in metres at its first upgrade level; a taller craft is refused
+# by the game. Raise it when the pad is upgraded (36 m at the second level, none at the third).
+PAD_HEIGHT_LIMIT = 20.0
+# The launch pad's mass limit in tonnes at its first upgrade level, in the game's own words:
+# "The LaunchPad can't support vessels heavier than 18t". Raise it when the pad is upgraded.
+PAD_MASS_LIMIT = 18.0
+# The game measures a craft by its models, which the design tools do not have: they know where
+# the nodes are. A stacked part's model reaches a little beyond its end nodes, and a part on a
+# surface can reach far beyond where it is attached (an antenna stands half a metre above its
+# mount, a landing leg hangs a metre below it). On the one craft measured both ways the models
+# reached 0.07 m beyond a stack node and 1.02 m beyond a surface mount; these allowances are
+# larger, so the estimate errs on the high side. A long part on a surface, such as a radial
+# booster, is not modelled.
+_STACK_REACH = 0.25
+_SURFACE_REACH = 1.5
 ROLES = (
     "engine", "tank", "pod", "probe", "decoupler", "separator", "parachute", "radial_parachute",
     "heat_shield", "leg", "solar", "antenna", "battery", "rcs", "adapter", "clamp",
@@ -140,6 +160,65 @@ def isp_for(phase: Phase, isp_sl: float, isp_vac: float) -> float:
 
 def at_surface_in_air(phase: Phase) -> bool:
     return phase.kind in ("launch", "hop", "landing") and BODIES[phase.body].has_atmosphere
+
+
+def height_estimate(craft: craftmod.Craft, catalogue: Catalogue) -> float:
+    """How tall ``craft`` is expected to stand, in metres, from where its parts' nodes are.
+
+    Stacked parts are measured from node to node; a part on a surface is taken to reach
+    ``_SURFACE_REACH`` above and below the point it is attached at. The real height is the span
+    of the parts' models, which only the page can measure once the model files are there.
+    """
+    low = high = None
+    for p in craft.parts:
+        info = catalogue[p.name]
+        if p.attach == "surface":
+            node = info.node("attach")
+            y = p.pos[1] + craftmod.q_rot(p.rot, node.pos)[1] if node is not None else p.pos[1]
+            ys = (y - _SURFACE_REACH, y + _SURFACE_REACH)
+        else:
+            ys = [p.pos[1] + craftmod.q_rot(p.rot, info.node(k).pos)[1]  # type: ignore[union-attr]
+                  for k in info.nodes if info.node(k) is not None]
+            ys = (min(ys) - _STACK_REACH, max(ys) + _STACK_REACH) if ys else (p.pos[1], p.pos[1])
+        low = ys[0] if low is None else min(low, ys[0])
+        high = ys[1] if high is None else max(high, ys[1])
+    return 0.0 if low is None or high is None else high - low
+
+
+def _height_problem(height: float) -> str | None:
+    """Why a craft of this height cannot be launched, or None when it can."""
+    if height <= PAD_HEIGHT_LIMIT:
+        return None
+    return (f"the craft would stand about {height:.2f} m tall and the launch pad takes at most "
+            f"{PAD_HEIGHT_LIMIT:g} m; use fewer or shorter tanks, or mount the parts on its surface lower down")
+
+
+def _mass_problem(mass: float) -> str | None:
+    """Why a craft of this mass cannot be launched, or None when it can."""
+    if mass <= PAD_MASS_LIMIT:
+        return None
+    return (f"the craft would weigh {mass:.2f} t and the launch pad takes at most {PAD_MASS_LIMIT:g} t; "
+            "use fewer or smaller tanks")
+
+
+def staging_table(craft: craftmod.Craft, catalogue: Catalogue) -> list[dict[str, Any]]:
+    """What each press of the staging key does, in flight order.
+
+    Read from the craft file's own ``ignite`` numbers, so a craft can be flown without the design
+    that made it.
+    """
+    rows = []
+    for stage in sorted({p.ignite for p in craft.parts if p.ignite >= 0}, reverse=True):
+        fired = [p for p in craft.parts if p.ignite == stage]
+        rows.append({
+            "press": len(rows) + 1,
+            "stage_number": stage,
+            "activates": sorted({p.name for p in fired}),
+            "ignites_engines": sorted({p.name for p in fired if catalogue[p.name].is_engine}),
+            "decouples": sorted({p.name for p in fired if catalogue[p.name].is_decoupler}),
+            "deploys_parachutes": sorted({p.name for p in fired if catalogue[p.name].is_parachute}),
+        })
+    return rows
 
 
 # ---- Part records -----------------------------------------------------------------------------
@@ -310,7 +389,8 @@ TOOLS: tuple[dict[str, Any], ...] = (
         "description": "Work out what a design gives: for every stage its wet and dry mass, the delta-v it delivers "
                        "with the mass above it as payload, and the thrust-to-weight ratio at the start of each of its "
                        "phases. Writes nothing. Returns ok=false and a list of problems when the design is incomplete, "
-                       "does not fit together, runs short of delta-v or has too little thrust.",
+                       "does not fit together, runs short of delta-v, has too little thrust or would stand taller "
+                       "than the launch pad; and how tall the craft would stand.",
         "parameters": {
             "type": "object", "additionalProperties": False, "required": ["design"],
             "properties": {"design": DESIGN_SCHEMA},
@@ -341,7 +421,7 @@ TOOLS: tuple[dict[str, Any], ...] = (
 _BY_NAME = {t["name"]: t for t in TOOLS}
 
 
-def _name_problem(name: str) -> str | None:
+def name_problem(name: str) -> str | None:
     """Why a craft name cannot be used, or None when it can.
 
     The name is the craft file's name, so it has to be one path segment Windows accepts: no ``/``
@@ -392,13 +472,16 @@ class Bench:
     crew: int
     out: Path
     name: str = ""
+    fixed_name: str = ""  # the name the player gave the craft: it is used whatever the LLM asks for
     seed: int = 0
     built: dict[str, Any] | None = None
     done: bool = False
     summary: str = ""
 
     def __post_init__(self) -> None:
-        if not self.name:
+        if self.fixed_name:
+            self.name = self.fixed_name
+        elif not self.name:
             self.name = f"{self.mission.id}_crew{self.crew}"
 
     @property
@@ -462,6 +545,8 @@ class Bench:
             "mission": m.title, "summary": m.summary, "crew": self.crew,
             "home": m.home, "target": m.target, "total_delta_v": round(m.total_delta_v),
             "needs": sorted(m.needs), "landing": m.landing,
+            "launch_pad_height_limit_m": PAD_HEIGHT_LIMIT,
+            "launch_pad_mass_limit_t": PAD_MASS_LIMIT,
             "phases": [
                 {"name": p.name, "kind": p.kind, "body": p.body, "delta_v": round(p.delta_v),
                  "isp": p.isp, "min_twr": p.min_twr, "twr_body": p.twr_body, "what_happens": p.note}
@@ -471,20 +556,24 @@ class Bench:
 
     def _analyse(self, args: dict[str, Any]) -> dict[str, Any]:
         report = self._report(args["design"])
-        if report["ok"]:
-            try:
-                self._placements(args["design"])  # the whole stack must place, not only add up
-            except craftmod.CraftError as exc:
-                report = {**report, "ok": False, "problems": [str(exc)]}
-        return report
+        if not report["ok"]:
+            return report
+        try:
+            placed = craftmod.place("", self._placements(args["design"]), self.catalogue, seed=self.seed)
+        except craftmod.CraftError as exc:  # the whole stack must place, not only add up
+            return {**report, "ok": False, "problems": [str(exc)]}
+        height = round(height_estimate(placed, self.catalogue), 2)
+        problem = _height_problem(height)
+        return {**report, "height_m": height, "ok": problem is None,
+                "problems": [*report["problems"], *([problem] if problem else [])]}
 
     def _build(self, args: dict[str, Any]) -> dict[str, Any]:
         design = args["design"]
         report = self._report(design)
         if not report["ok"]:
             return report
-        name = str(args.get("name") or self.name).strip()
-        problem = _name_problem(name)
+        name = self.fixed_name or str(args.get("name") or self.name).strip()
+        problem = name_problem(name)
         if problem:
             return {"ok": False, "problems": [problem]}
         self.name = name
@@ -496,6 +585,10 @@ class Bench:
             problems = craftmod.check(c, self.catalogue)
         except craftmod.CraftError as exc:
             return {"ok": False, "problems": [str(exc)]}
+        height = round(height_estimate(c, self.catalogue), 2)
+        too_tall = _height_problem(height)
+        if too_tall:
+            problems.append(too_tall)
         if problems:
             return {"ok": False, "problems": problems}
         self.out.mkdir(parents=True, exist_ok=True)
@@ -506,7 +599,7 @@ class Bench:
             return {"ok": False, "problems": [f"the craft file could not be written: {exc}"]}
         info = [self.catalogue[p.name] for p in c.parts]
         report.update(
-            craft_path=str(path), craft_name=name, part_count=len(c.parts),
+            craft_path=str(path), craft_name=name, part_count=len(c.parts), height_m=height,
             wet_mass_t=round(sum(wet_mass(p, self.catalogue.density) for p in info), 2),
             cost=round(sum(p.cost for p in info)),
             staging=self._staging_table(c),
@@ -741,6 +834,9 @@ class Bench:
 
         total_wet = sum(wet_mass(p, cat.density) for p in payload_parts + surface_on.get("command", [])) + sum(
             s.dry + s.prop for s in stages)
+        too_heavy = _mass_problem(total_wet)
+        if too_heavy:
+            problems.append(too_heavy)
         return {
             "ok": not problems,
             "problems": problems,
@@ -749,6 +845,7 @@ class Bench:
             "total_delta_v": round(sum(s.delta_v for s in stages)),
             "mission_delta_v": round(self.mission.total_delta_v),
             "wet_mass_t": round(total_wet, 2),
+            "pad_mass_limit_t": PAD_MASS_LIMIT,
             "part_count": len(payload_parts) + len(surface_parts) + sum(len(s.parts()) + (1 if s.decoupler_below else 0) for s in stages),
             "cost": round(sum(p.cost for p in payload_parts + surface_parts) + sum(p.cost for s in stages for p in s.parts())),
         }
@@ -835,15 +932,4 @@ class Bench:
 
     def _staging_table(self, c: craftmod.Craft) -> list[dict[str, Any]]:
         """What each press of the staging key does, in flight order."""
-        rows = []
-        for stage in sorted({p.ignite for p in c.parts if p.ignite >= 0}, reverse=True):
-            fired = [p for p in c.parts if p.ignite == stage]
-            rows.append({
-                "press": len(rows) + 1,
-                "stage_number": stage,
-                "activates": sorted({p.name for p in fired}),
-                "ignites_engines": sorted({p.name for p in fired if self.catalogue[p.name].is_engine}),
-                "decouples": sorted({p.name for p in fired if self.catalogue[p.name].is_decoupler}),
-                "deploys_parachutes": sorted({p.name for p in fired if self.catalogue[p.name].is_parachute}),
-            })
-        return rows
+        return staging_table(c, self.catalogue)

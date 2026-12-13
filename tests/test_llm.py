@@ -307,6 +307,25 @@ def test_tool_results_and_the_next_request_round_trip() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"role": "assistant", "content": None},  # an empty turn
+        {"role": "assistant"},  # no content at all
+        {"role": "assistant", "content": ["Two ", {"type": "text", "text": "steps."}]},  # a bare string among blocks
+        {"role": "assistant", "content": {"type": "text", "text": "Thinking."}},  # a single block
+    ],
+)
+def test_an_answer_can_always_be_sent_back(reply: dict[str, Any]) -> None:
+    opener = FakeOpener(message(reply), message({"role": "assistant", "content": "done"}))
+    client = Client(PPQ, opener=opener)
+
+    turn = client.complete_tools(SYSTEM, MESSAGES, TOOLS)
+    client.complete_tools(SYSTEM, [*MESSAGES, turn.message], TOOLS)  # the agent's next request
+
+    assert opener.bodies[1]["messages"][2] == {"role": "assistant", "content": turn.text}
+
+
 def test_tool_results_for_a_turn_without_calls_is_empty() -> None:
     turn = ToolTurn(text="nothing to do", calls=(), message={"role": "assistant", "content": "nothing to do"})
     assert Client(PPQ).tool_results(turn, []) == []
@@ -401,6 +420,25 @@ def test_fallback_drops_temperature() -> None:
     assert first["temperature"] == 0.2
     assert "temperature" not in second
     assert second["max_tokens"] == first["max_tokens"]
+
+
+def test_require_tool_call_sends_required() -> None:
+    opener = FakeOpener(message({"role": "assistant", "content": "done"}))
+    Client(PPQ, opener=opener).complete_tools(SYSTEM, MESSAGES, TOOLS, require_tool_call=True)
+    body = opener.bodies[0]
+    assert body is not None and body["tool_choice"] == "required" and body["tools"] == WIRE_TOOLS
+
+
+def test_a_provider_without_required_is_retried_with_auto() -> None:
+    opener = FakeOpener(
+        http_error(400, '{"error": {"message": "Unsupported value: tool_choice must be auto or none"}}'),
+        message({"role": "assistant", "content": "done"}),
+    )
+    assert Client(PPQ, opener=opener).complete_tools(
+        SYSTEM, MESSAGES, TOOLS, require_tool_call=True).text == "done"
+    first, second = opener.bodies
+    assert first is not None and first["tool_choice"] == "required"
+    assert second is not None and second["tool_choice"] == "auto"
 
 
 def test_fallbacks_are_applied_at_most_once_each() -> None:

@@ -41,6 +41,7 @@ def test_a_run_designs_and_writes_the_craft(catalogue: parts.Catalogue, tmp_path
     session = agent.run("lko_chute", 1, catalogue, client, tmp_path / "out", on_event=lines.append)
 
     assert session.finished and session.bench.done
+    assert client.requirements and all(client.requirements)  # a text-only answer cannot stall the design
     assert session.turns == 5
     assert [entry["tool"] for entry in session.transcript] == [
         "mission_phases", "list_parts", "analyse", "build", "finish"]
@@ -60,6 +61,16 @@ def test_a_run_designs_and_writes_the_craft(catalogue: parts.Catalogue, tmp_path
     assert any(line.startswith("build: ") and "against 3870 m/s needed, 12 parts" in line for line in lines)
     assert lines[-1] == "finished"
     assert "built Orbiter: 12 parts" in session.report()
+
+
+def test_prose_answers_are_re_asked_without_being_kept(catalogue: parts.Catalogue, tmp_path: Path) -> None:
+    client = Scripted(plan_for(CHUTE, "Orbiter"), silent_turns=agent.MAX_NUDGES)
+    session = agent.run("lko_chute", 1, catalogue, client, tmp_path / "out")
+
+    assert session.finished and session.nudges == agent.MAX_NUDGES
+    # A prose answer is not fed back as the model's own turn; the nudge replaces it.
+    assert "I will answer in prose." not in json.dumps(client.requests)
+    assert sum("did not call a tool" in str(m.get("content")) for m in client.requests[-1]) == agent.MAX_NUDGES
 
 
 def test_the_llm_is_given_the_mission_the_tools_and_every_result(catalogue: parts.Catalogue, tmp_path: Path) -> None:
@@ -154,14 +165,16 @@ def test_a_model_that_stops_after_the_build_is_taken_at_its_word(catalogue: part
     assert session.nudges == 0 and len(client.requests) == 5  # so it was never asked to carry on
 
 
-def test_a_model_that_stops_early_is_nudged_twice_then_given_up_on(catalogue: parts.Catalogue, tmp_path: Path) -> None:
+def test_a_model_that_stops_early_is_nudged_then_given_up_on(catalogue: parts.Catalogue, tmp_path: Path) -> None:
     client = Scripted([("mission_phases", {})])
-    with pytest.raises(agent.AgentError, match="did not finish the design in 4 turns"):
+    turns = 1 + agent.MAX_NUDGES + 1  # the tool call, the nudged answers, and the one that gives up
+    with pytest.raises(agent.AgentError, match=f"the LLM stopped calling tools after {turns} turns: "
+                                              f"its last {agent.MAX_NUDGES + 1} answers held no tool call"):
         agent.run("lko_chute", 1, catalogue, client, tmp_path / "out")
 
-    assert len(client.requests) == 4
+    assert len(client.requests) == turns
     assert client.requests[2][-1] == {"role": "user", "content": agent._NUDGE}
-    assert client.requests[3][-1] == {"role": "user", "content": agent._NUDGE}
+    assert client.requests[-1][-1] == {"role": "user", "content": agent._NUDGE}
     assert not (tmp_path / "out").exists()
 
 
@@ -193,8 +206,22 @@ def test_a_bad_request_costs_no_llm_call(catalogue: parts.Catalogue, tmp_path: P
         agent.run("lko_chute", 2, catalogue, client, tmp_path / "out")
     with pytest.raises(agent.AgentError, match="not True"):
         agent.run("lko_chute", True, catalogue, client, tmp_path / "out")
+    with pytest.raises(agent.AgentError, match="cannot be used"):
+        agent.run("lko_chute", 1, catalogue, client, tmp_path / "out", name="out/../escape")
     assert client.requests == []
     assert not (tmp_path / "out").exists()
+
+
+def test_the_name_given_is_the_crafts_name_and_its_files(catalogue: parts.Catalogue, tmp_path: Path) -> None:
+    client = Scripted(plan_for(CHUTE, "Whatever The Model Asked"))
+    session = agent.run("lko_chute", 1, catalogue, client, tmp_path / "out", name="  My Orbiter  ")
+
+    assert session.finished and session.built is not None
+    assert session.built["craft_name"] == "My Orbiter"
+    craft_path = tmp_path / "out" / "My Orbiter.craft"
+    assert Path(session.built["craft_path"]) == craft_path and craft_path.is_file()
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["My Orbiter.craft"]
+    assert craftmod.read(craft_path.read_text(encoding="utf-8")).name == "My Orbiter"
 
 
 def test_a_design_needs_nothing_but_a_mission_a_crew_and_parts(install: Install, tmp_path: Path) -> None:

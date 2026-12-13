@@ -31,7 +31,7 @@ from typing import Any, Callable, Iterator, Mapping
 
 from .llm import validate
 
-__all__ = ["FlightError", "VesselLost", "Session", "SAS_MODES"]
+__all__ = ["FlightError", "VesselLost", "Session", "SAS_MODES", "connect_to"]
 
 SAS_MODES = ("stability_assist", "prograde", "retrograde", "normal", "anti_normal", "radial", "anti_radial",
              "maneuver", "target", "anti_target")  # the members of kRPC's SASMode
@@ -53,12 +53,54 @@ class VesselLost(FlightError):
     """The vessel this session flies is no longer the one in the game; the flight cannot go on."""
 
 
-def _connect() -> Any:
+_DEFAULT_ADDRESS = "127.0.0.1"
+_DEFAULT_PORT = 50000
+
+
+def _split_server(server: str) -> tuple[str, int]:
+    """``address`` or ``address:port`` as the address and the port to connect to; empty is kRPC's default."""
+    text = server.strip()
+    if not text:
+        return _DEFAULT_ADDRESS, _DEFAULT_PORT
+    host, colon, port = text.rpartition(":")
+    if not colon:
+        host, port = text, ""
+    if not host or ":" in host:
+        raise FlightError(f"the kRPC server must be an address or address:port, not {server!r}")
+    if port and (not port.isascii() or not port.isdigit() or not 1 <= int(port) <= 65535):
+        raise FlightError(f"the kRPC server's port must be a number from 1 to 65535, not {port!r}")
+    return host, int(port) if port else _DEFAULT_PORT
+
+
+def connect_to(server: str = "") -> Callable[[], Any]:
+    """A ``connect`` for :class:`Session` that talks to the kRPC server at ``server``.
+
+    ``server`` is ``address`` or ``address:port``; empty is kRPC's own default, 127.0.0.1:50000.
+    The program need not run on the machine the game runs on, so the server can be another one.
+    """
+    host, port = _split_server(server)
+
+    def connect() -> Any:
+        try:
+            return _connect(host, port)
+        except ImportError:
+            raise  # the client is missing: Session says so
+        except Exception as exc:
+            raise FlightError(
+                f"could not connect to KSP over kRPC at {host}:{port} ({exc}); start the kRPC server in the game, "
+                "make it listen on that address, and turn on 'Simulate in Background'"
+            ) from exc
+
+    return connect
+
+
+def _connect(address: str = _DEFAULT_ADDRESS, port: int = _DEFAULT_PORT) -> Any:
     import krpc  # imported here so the module works without the launcher extra
 
     # A server that asks the player to approve each connection shows a dialog in the game, which
-    # takes a person longer than the 5 seconds krpc waits by default.
-    return krpc.connect(name="craftwright", handshake_timeout=60)
+    # takes a person longer than the 5 seconds krpc waits by default. A network that drops the
+    # connection attempt instead of refusing it is given ten seconds.
+    return krpc.connect(name="craftwright", address=address, port=port, timeout=10, handshake_timeout=60)
 
 
 def _schema(properties: Mapping[str, Any], required: tuple[str, ...] = ()) -> dict[str, Any]:
@@ -313,6 +355,8 @@ class Session:
         if self._conn is None:
             try:
                 self._conn = self._connect()
+            except FlightError:
+                raise  # the connect function already said what failed
             except ImportError as exc:
                 raise FlightError("the kRPC client is missing from this installation (the krpc package could not be imported)") from exc
             except Exception as exc:

@@ -14,9 +14,9 @@ from typing import Any, Callable
 import pytest
 
 from craftwright import craft as craftmod
-from craftwright import missions, parts
+from craftwright import designtools, missions, parts
 from craftwright.designtools import Bench, DesignToolError
-from conftest import CHUTE, LANDER
+from conftest import CHUTE, LANDER, LKO
 
 Install = Callable[[], Path]
 
@@ -216,6 +216,72 @@ def test_a_stack_that_cannot_be_placed_is_reported_not_raised(bench: Bench) -> N
     assert problem(report, "panel cannot sit under shield")
 
 
+# ---- The launch pad's height limit -------------------------------------------------------------
+
+
+def test_the_pad_limit_and_the_height_are_reported(bench: Bench) -> None:
+    assert bench.call("mission_phases", {})["launch_pad_height_limit_m"] == designtools.PAD_HEIGHT_LIMIT
+    report = bench.call("analyse", {"design": LANDER})
+    assert report["ok"] is True and report["problems"] == []
+    # The stack is 14.39 m from node to node; the estimate adds what the models reach beyond them.
+    assert report["height_m"] == pytest.approx(designtools.height_estimate(
+        craftmod.place("", bench._placements(LANDER), bench.catalogue), bench.catalogue), abs=0.01)
+    assert report["height_m"] < designtools.PAD_HEIGHT_LIMIT
+    assert bench.call("build", {"design": LANDER})["height_m"] == report["height_m"]
+
+
+def test_a_craft_taller_than_the_pad_is_refused_and_nothing_is_written(bench: Bench, tmp_path: Path) -> None:
+    # One more 3 m tank on the booster: the craft adds up, but it would not fit on the pad.
+    tall = with_(LANDER, stages=[LANDER["stages"][0], {**LANDER["stages"][1], "tanks": ["tank2"] * 5}])
+    report = bench.call("analyse", {"design": tall})
+    assert report["ok"] is False
+    assert problem(report, f"the craft would stand about {report['height_m']:.2f} m tall")
+    assert problem(report, f"the launch pad takes at most {designtools.PAD_HEIGHT_LIMIT:g} m")
+    assert report["height_m"] > designtools.PAD_HEIGHT_LIMIT
+    # The extra tank still delivers the delta-v the phase needs: height alone is the problem.
+    assert len(report["problems"]) == 1
+
+    built = bench.call("build", {"design": tall})
+    assert built["ok"] is False and "craft_path" not in built
+    assert not (tmp_path / "out").exists() and bench.built is None
+
+
+def test_the_height_estimate_counts_what_parts_on_the_surface_reach(bench: Bench) -> None:
+    # An antenna on the side of the command part is counted as reaching above and below its mount.
+    bare = designtools.height_estimate(craftmod.place("", bench._placements(with_(LANDER, surface=[])), bench.catalogue), bench.catalogue)
+    with_antenna = designtools.height_estimate(craftmod.place("", bench._placements(LANDER), bench.catalogue), bench.catalogue)
+    assert with_antenna > bare
+    assert with_antenna <= designtools.PAD_HEIGHT_LIMIT
+
+
+# ---- The launch pad's mass limit ---------------------------------------------------------------
+
+
+def test_the_pad_mass_limit_and_the_mass_are_reported(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(designtools, "PAD_MASS_LIMIT", 18.0)
+    assert bench.call("mission_phases", {})["launch_pad_mass_limit_t"] == 18.0
+    light = Bench(bench.catalogue, missions.preset("lko"), 1, bench.out)  # 14.88 t: one stage to orbit
+    report = light.call("analyse", {"design": LKO})
+    assert report["ok"] is True and report["problems"] == []
+    assert report["pad_mass_limit_t"] == 18.0 and report["wet_mass_t"] == pytest.approx(14.88, abs=0.01)
+    assert light.call("build", {"design": LKO, "name": "Light"})["wet_mass_t"] == report["wet_mass_t"]
+
+
+def test_a_craft_heavier_than_the_pad_is_refused_and_nothing_is_written(
+        bench: Bench, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(designtools, "PAD_MASS_LIMIT", 18.0)
+    # Every stage delivers the delta-v its phases need; the craft is simply 84.61 t.
+    report = bench.call("analyse", {"design": LANDER})
+    assert report["ok"] is False
+    assert problem(report, f"the craft would weigh {report['wet_mass_t']:.2f} t")
+    assert problem(report, "the launch pad takes at most 18 t")
+    assert len(report["problems"]) == 1
+
+    built = bench.call("build", {"design": LANDER, "name": "Heavy"})
+    assert built["ok"] is False and "craft_path" not in built
+    assert not (tmp_path / "out").exists() and bench.built is None
+
+
 # ---- Notes, not problems ----------------------------------------------------------------------
 
 
@@ -303,6 +369,19 @@ def test_a_craft_keeps_its_name_once_it_is_built(bench: Bench, tmp_path: Path) -
     bench.call("build", {"design": LANDER, "name": "Test Rocket"})
     assert bench.call("build", {"design": LANDER})["craft_name"] == "Test Rocket"  # a blank name keeps the last one
     assert (tmp_path / "out" / "Test Rocket.craft").is_file()
+
+
+def test_a_name_the_player_gave_is_the_one_used(install: Install, tmp_path: Path) -> None:
+    bench = Bench(parts.load(install()), missions.preset("lko_propulsive"), 1, tmp_path / "out", fixed_name="My Lander")
+    report = bench.call("build", {"design": LANDER, "name": "Whatever The Model Asked"})
+    assert report["ok"] is True, report["problems"]
+    assert report["craft_name"] == "My Lander"
+    assert report["craft_path"] == str(tmp_path / "out" / "My Lander.craft")
+    assert (tmp_path / "out" / "My Lander.craft").is_file()
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["My Lander.craft"]
+    assert craftmod.read((tmp_path / "out" / "My Lander.craft").read_text(encoding="utf-8")).name == "My Lander"
+    # A blank name from the model keeps it too.
+    assert bench.call("build", {"design": LANDER})["craft_name"] == "My Lander"
 
 
 def test_a_fresh_bench_is_named_after_the_mission_and_crew(bench: Bench, tmp_path: Path) -> None:

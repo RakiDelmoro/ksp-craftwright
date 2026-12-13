@@ -1,4 +1,4 @@
-"""Command line: ``craftwright catalogue | missions | design | check | serve``."""
+"""Command line: ``craftwright catalogue | missions | design | fly | check | serve``."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import agent, craft as craftmod, missions, parts, settings, web
+from . import agent, craft as craftmod, designtools, flighttools, missions, parts, settings, web
 from .llm import LlmError
 
 __all__ = ["main"]
@@ -59,15 +59,46 @@ def _cmd_missions(args: argparse.Namespace) -> int:
 def _cmd_design(args: argparse.Namespace) -> int:
     paths = _paths(args)
     cat = _catalogue(args)
-    agent.check(args.mission, args.crew)  # before anything is created or asked
+    agent.check(args.mission, args.crew, args.name)  # before anything is created or asked
     client = _store(args).client()
     paths.out.mkdir(parents=True, exist_ok=True)
     session = agent.run(
         args.mission, args.crew, cat, client, paths.out,
-        max_turns=args.max_turns, on_event=lambda line: print(line, flush=True),
+        max_turns=args.max_turns, name=args.name, on_event=lambda line: print(line, flush=True),
     )
     print()
     print(session.report())
+    return 0
+
+
+def _cmd_fly(args: argparse.Namespace) -> int:
+    paths = _paths(args)
+    agent.check(args.mission, args.crew, args.name)  # before anything is read or connected
+    cat = _catalogue(args)
+    path = paths.out / f"{args.name}.craft"
+    try:
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError as exc:
+        raise FileNotFoundError(f"{path} could not be read ({exc}); design the craft first") from exc
+    c = craftmod.read(text)
+    problems = craftmod.check(c, cat)
+    if problems:
+        raise craftmod.CraftError("; ".join(problems))
+    store = _store(args)
+    client = store.client()
+    session = flighttools.Session(flighttools.connect_to(store.load().krpc))
+    if args.launch:  # from the save's VAB: the craft must already be installed there
+        try:
+            session.launch(args.name)
+        except BaseException:
+            session.close()
+            raise
+    flown = agent.fly(args.mission, args.crew, args.name, designtools.staging_table(c, cat), client, session,
+                      max_turns=args.max_turns, on_event=lambda line: print(line, flush=True))
+    if not flown.vessel:  # the pad held no vessel, or one with another name: nothing was flown
+        raise flighttools.FlightError(flown.ended or "there was no vessel to fly")
+    print()
+    print(flown.report())
     return 0
 
 
@@ -107,7 +138,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("mission", choices=[m.id for m in missions.menu()])
     p.add_argument("--crew", type=int, default=1, help="0 for a probe")
     p.add_argument("--max-turns", type=int, default=agent.MAX_TURNS, help="how many LLM turns to allow")
+    p.add_argument("--name", default="", help="the craft's name and its file's name; default lets the LLM name it")
     p.set_defaults(run=_cmd_design)
+
+    p = sub.add_parser("fly", help="have the LLM fly a craft already on the pad, or launch it from the VAB first")
+    p.add_argument("mission", choices=[m.id for m in missions.menu()])
+    p.add_argument("--name", required=True, help="the craft's name; its file is out/<name>.craft")
+    p.add_argument("--crew", type=int, default=1, help="0 for a probe")
+    p.add_argument("--launch", action="store_true",
+                   help="put the craft from the save's VAB on the pad instead of flying the one already there")
+    p.add_argument("--max-turns", type=int, default=agent.MAX_FLIGHT_TURNS, help="how many LLM turns to allow")
+    p.set_defaults(run=_cmd_fly)
 
     p = sub.add_parser("check", help="statically check a .craft file against the catalogue")
     p.add_argument("file")
@@ -126,7 +167,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return int(args.run(args))
-    except (agent.AgentError, craftmod.CraftError, LlmError, settings.SettingsError, FileNotFoundError) as exc:
+    except (agent.AgentError, craftmod.CraftError, flighttools.FlightError, LlmError, settings.SettingsError,
+            FileNotFoundError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

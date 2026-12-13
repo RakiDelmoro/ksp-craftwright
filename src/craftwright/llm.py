@@ -53,6 +53,7 @@ class _Tuning:
 
     max_completion_tokens: bool = False
     drop_temperature: bool = False
+    relax_tool_choice: bool = False
 
 
 def _snippet(text: str, limit: int = _ERROR_BODY_LIMIT) -> str:
@@ -90,6 +91,23 @@ def _content_text(content: Any) -> str:
                 parts.append(part["text"])
         return "".join(parts)
     return ""
+
+
+def _echoable_content(content: Any, *, calls: bool) -> Any:
+    """An assistant ``content`` in a shape every OpenAI-compatible API takes back.
+
+    The message a provider sends is appended to the conversation and sent again, so it has to be
+    what :func:`_check_inputs` accepts. Text and lists of blocks go back as they came; a turn that
+    only calls tools keeps ``null``; anything else (no content at all, a single block, a list that
+    mixes blocks with bare strings) goes back as its text.
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list) and all(isinstance(block, Mapping) for block in content):
+        return content
+    if content is None and calls:
+        return None
+    return _content_text(content)
 
 
 def _read_error_body(exc: urllib.error.HTTPError) -> str:
@@ -218,8 +236,14 @@ class Client:
         *,
         max_tokens: int = 4096,
         temperature: float = 0.2,
+        require_tool_call: bool = False,
     ) -> ToolTurn:
-        """Return one assistant turn, which may hold text, tool calls, both or neither."""
+        """Return one assistant turn, which may hold text, tool calls, both or neither.
+
+        ``require_tool_call`` asks the provider to refuse an answer with no tool call, so a loop
+        that must keep going cannot stall on a plain-text reply. A provider that rejects
+        ``tool_choice: required`` is retried once with ``auto``.
+        """
         try:
             _check_inputs(system, messages)
             wire_tools = [_wire_tool(tool, index) for index, tool in enumerate(tools)]
@@ -228,6 +252,8 @@ class Client:
             while True:
                 body = self._body(system, messages, max_tokens, temperature, tuning)
                 _add_tools(body, wire_tools)
+                if require_tool_call and wire_tools and not tuning.relax_tool_choice:
+                    body["tool_choice"] = "required"
                 try:
                     data = self._exchange(url, body)
                 except _HttpStatus as exc:
@@ -497,13 +523,14 @@ def _tool_turn(data: Mapping[str, Any], url: str) -> ToolTurn:
         )
     wire = _plain(dict(message))
     wire["role"] = "assistant"
-    text = _content_text(wire.get("content"))
     raw_calls = wire.get("tool_calls")
     if raw_calls is not None and not isinstance(raw_calls, list):
         raise LlmError(
             f"the response from {url} has a tool_calls field that is not a list; "
             f"server said: {_snippet(json.dumps(data))}"
         )
+    wire["content"] = _echoable_content(wire.get("content"), calls=bool(raw_calls))
+    text = _content_text(wire["content"])
     calls: list[ToolCall] = []
     for entry in raw_calls or []:
         if not isinstance(entry, Mapping):
@@ -549,6 +576,9 @@ def _apply_fallbacks(body: str, tuning: _Tuning) -> bool:
         changed = True
     if "temperature" in text and not tuning.drop_temperature:
         tuning.drop_temperature = True
+        changed = True
+    if "tool_choice" in text and not tuning.relax_tool_choice:
+        tuning.relax_tool_choice = True
         changed = True
     return changed
 
