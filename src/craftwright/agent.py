@@ -288,16 +288,28 @@ def _describe(tool: str, result: Any) -> str:
 # ---- Flying -----------------------------------------------------------------------------------
 
 
-_FLIGHT_SYSTEM = """\
-You are flying a spacecraft in Kerbal Space Program 1.12.5 through a set of tools. You do not
-write a script; you fly the vessel now, one tool call at a time, reading what the game reports.
-
+_FLIGHT_SYSTEM_PAUSED = """\
 How the game behaves:
 - The game is paused while you think. It runs only inside a `wait` call, for as long as you ask,
   and for a moment inside `stage`. Nothing you set takes effect on the vessel until the game runs.
 - Make a change, then `wait` a few seconds, then read the state the wait returns. While the engine
   is burning, never wait more than 5 seconds; the vessel moves hundreds of metres in that time.
-- The throttle in status is what the game last applied; it changes one tick after you set it.
+"""
+
+_FLIGHT_SYSTEM_REALTIME = """\
+How the game behaves:
+- The game runs in real time, including while you think: the vessel keeps moving between your
+  calls. Act promptly. A `wait` lets a known number of seconds pass, and returns the state; it
+  does not pause anything. While the engine is burning, never wait more than 5 seconds.
+- Nothing you set takes effect until the game has run; a `wait` of a second or two is usually
+  enough to see it. Until then `status` reports what the game last applied.
+"""
+
+_FLIGHT_SYSTEM = """\
+You are flying a spacecraft in Kerbal Space Program 1.12.5 through a set of tools. You do not
+write a script; you fly the vessel now, one tool call at a time, reading what the game reports.
+
+{mode}
 - Set the throttle to 0 before each `stage` call: the game runs for a moment while the stage
   fires, and the engine would burn at whatever throttle is set. After staging, set the throttle
   you want.
@@ -313,6 +325,10 @@ How to work:
 
 Be careful and literal: do what the tools report, not what you expect. Keep thinking short.
 """
+
+
+def _flight_system(pause: bool) -> str:
+    return _FLIGHT_SYSTEM.format(mode=_FLIGHT_SYSTEM_PAUSED if pause else _FLIGHT_SYSTEM_REALTIME)
 
 
 @dataclass(slots=True)
@@ -373,22 +389,19 @@ def _trim(messages: list[dict[str, Any]], turns: int) -> list[dict[str, Any]]:
     return messages if len(starts) <= turns else [messages[0], *messages[starts[-turns]:]]
 
 
-def _ask(client: Client, messages: list[dict[str, Any]], tools: Any, cancel: Any) -> ToolTurn | None:
-    """One LLM turn, abandoned as soon as ``cancel`` is set (None when it was).
-
-    The request runs in a daemon thread so that stopping a flight does not wait for the provider.
-    An abandoned request's answer is never used; it only holds a socket until it returns.
-    """
+def _ask(client: Client, messages: list[dict[str, Any]], tools: Any, cancel: Any,
+         system: str = _FLIGHT_SYSTEM) -> ToolTurn | None:
+    """One LLM turn, abandoned as soon as ``cancel`` is set (None when it was)."""
     def request(system: str, messages: list[dict[str, Any]]) -> ToolTurn:
         return client.complete_tools(system, messages, tools, max_tokens=2048, temperature=0.1)
 
     if cancel is None:
-        return request(_FLIGHT_SYSTEM, messages)
+        return request(system, messages)
     outcome: list[Any] = []
 
     def run() -> None:
         try:
-            outcome.append(request(_FLIGHT_SYSTEM, messages))
+            outcome.append(request(system, messages))
         except Exception as exc:  # re-raised in the flight's own thread below
             outcome.append(exc)
 
@@ -414,6 +427,7 @@ def fly(
     max_turns: int = MAX_FLIGHT_TURNS,
     on_event: Callable[[str], None] | None = None,
     cancel: Any | None = None,
+    pause: bool = True,
 ) -> FlightSession:
     """Let the LLM fly the vessel that is active in the game, which must be called ``craft``.
 
@@ -442,16 +456,18 @@ def fly(
             return result
         messages.append({"role": "user", "content": _flight_task(m, crew, craft, staging, state)})
         try:
-            session.set_paused(True)  # from here on the vessel only moves inside a wait
+            session.set_paused(pause)  # real time: the game never stops for the model
         except flighttools.FlightError as exc:
-            result.ended = f"the game could not be paused: {exc}"
+            result.ended = (f"the game could not be paused: {exc}" if pause
+                            else f"the game could not be put in real time: {exc}")
             return result
         for _ in range(max_turns):
             if cancel is not None and cancel.is_set():
                 result.ended = "the flight was stopped"
                 break
             try:
-                turn = _ask(client, _trim(messages, FLIGHT_CONTEXT_TURNS), session.tools, cancel)
+                turn = _ask(client, _trim(messages, FLIGHT_CONTEXT_TURNS), session.tools, cancel,
+                            _flight_system(pause))
             except LlmError as exc:
                 result.ended = f"the LLM did not answer: {exc}"
                 break

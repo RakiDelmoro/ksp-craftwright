@@ -139,8 +139,8 @@ def test_the_settings_and_the_model_list(ksp_data: Path, tmp_path: Path, serve: 
     status, body = _get(base + "/api/settings")
     assert status == 200
     assert json.loads(body) == {
-        "model": settings.DEFAULT_MODEL, "ksp": "", "save": "default", "krpc": "", "has_key": False,
-        "key_file": str(tmp_path / "home" / "ppq-key.txt"),
+        "model": settings.DEFAULT_MODEL, "ksp": "", "save": "default", "krpc": "", "pause": False,
+        "has_key": False, "key_file": str(tmp_path / "home" / "ppq-key.txt"),
     }
 
     status, body = _get(base + "/api/models")
@@ -158,11 +158,12 @@ def test_saving_the_settings_stores_the_key_and_never_returns_it(
     key_file = tmp_path / "home" / "ppq-key.txt"
 
     status, data = _post(base + "/api/settings",
-                         {"model": "a/no-tools", "key": " sk-secret ", "ksp": "C:\\KSP", "save": "career"})
+                         {"model": "a/no-tools", "key": " sk-secret ", "ksp": "C:\\KSP", "save": "career",
+                          "pause": True})
     assert status == 200 and str(key_file) in data["message"]
     assert key_file.read_text() == "sk-secret\n"
     assert json.loads((tmp_path / "home" / "settings.json").read_text()) == {
-        "model": "a/no-tools", "ksp": "C:\\KSP", "save": "career", "krpc": ""}
+        "model": "a/no-tools", "ksp": "C:\\KSP", "save": "career", "krpc": "", "pause": True}
 
     status, body = _get(base + "/api/settings")
     assert status == 200 and "sk-secret" not in body.decode()
@@ -174,7 +175,7 @@ def test_saving_the_settings_stores_the_key_and_never_returns_it(
     assert _post(base + "/api/settings", {"model": "a/no-tools", "key": "", "ksp": "", "save": ""})[0] == 200
     assert key_file.read_text() == "sk-secret\n"
     status, data = _post(base + "/api/settings", {"model": 5})
-    assert status == 400 and "must all be text" in data["error"]
+    assert status == 400 and "must be text" in data["error"]
 
 
 def test_nothing_has_run_yet(ksp_data: Path, tmp_path: Path, serve: Callable[[web.App], str]) -> None:

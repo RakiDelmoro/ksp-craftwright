@@ -94,7 +94,7 @@ def _cmd_fly(args: argparse.Namespace) -> int:
             session.close()
             raise
     flown = agent.fly(args.mission, args.crew, args.name, designtools.staging_table(c, cat), client, session,
-                      max_turns=args.max_turns, on_event=lambda line: print(line, flush=True))
+                      max_turns=args.max_turns, on_event=lambda line: print(line, flush=True), pause=args.pause)
     if not flown.vessel:  # the pad held no vessel, or one with another name: nothing was flown
         raise flighttools.FlightError(flown.ended or "there was no vessel to fly")
     print()
@@ -147,6 +147,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--crew", type=int, default=1, help="0 for a probe")
     p.add_argument("--launch", action="store_true",
                    help="put the craft from the save's VAB on the pad instead of flying the one already there")
+    p.add_argument("--pause", action="store_true",
+                   help="pause the game while the LLM thinks; default is real time")
     p.add_argument("--max-turns", type=int, default=agent.MAX_FLIGHT_TURNS, help="how many LLM turns to allow")
     p.set_defaults(run=_cmd_fly)
 

@@ -171,6 +171,8 @@ PAGE = """<!doctype html>
         <label style="flex:1 1 240px">kRPC server
           <input id="krpc" name="krpc" type="text" placeholder="127.0.0.1:50000">
         </label>
+        <label style="flex:0 0 auto"><input id="pause" name="pause" type="checkbox">
+          Pause the game while the LLM thinks</label>
       </div>
       <div class="row">
         <button id="install" type="button" class="ghost">Install files</button>
@@ -191,7 +193,8 @@ PAGE = """<!doctype html>
         launched yourself, when its name is the designed craft's. The game needs kRPC running (its servers start
         with the game), “Simulate in Background” on, and “Pause the server when the game pauses” off in the kRPC
         window. The kRPC server is where the game is reached (another machine's address when they are not the same
-        machine). The game is paused while the LLM thinks. The parts are read from the KSP folder above, or from
+        machine). Tick “Pause the game while the LLM thinks” to stop time between commands; left
+        unticked the game runs in real time while the model thinks. The parts are read from the KSP folder above, or from
         the copied install when it is empty; press Save settings after changing any of these.</p>
     </form>
     <div class="status" id="gameStatus" role="status"></div>
@@ -203,7 +206,7 @@ PAGE = """<!doctype html>
 <script>
 const $ = (id) => document.getElementById(id);
 const say = (el, text, kind) => { el.textContent = text; el.dataset.kind = kind || ""; };
-const game = () => ({ ksp: $("ksp").value, save: $("save").value, krpc: $("krpc").value });
+const game = () => ({ ksp: $("ksp").value, save: $("save").value, krpc: $("krpc").value, pause: $("pause").checked });
 
 async function api(path, body) {
   const res = await fetch(path, body ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : undefined);
@@ -351,6 +354,7 @@ async function loadSettings() {
   $("ksp").value = s.ksp || "";
   $("save").value = s.save || "default";
   $("krpc").value = s.krpc || "";
+  $("pause").checked = Boolean(s.pause);
   $("key").placeholder = s.has_key ? "A key is saved" : "sk-...";
   $("llmHint").textContent = `Picking a model saves it at once. The key is saved in ${s.key_file} and never sent ` +
     "back to this page; leave the field empty to keep the saved key. Save settings also remembers the KSP folder, " +
@@ -366,7 +370,7 @@ async function loadSettings() {
 async function saveSettings() {
   $("llmSave").disabled = true;
   try {
-    const data = await api("/api/settings", { model: $("model").value, key: $("key").value, ksp: $("ksp").value, save: $("save").value, krpc: $("krpc").value });
+    const data = await api("/api/settings", { model: $("model").value, key: $("key").value, ksp: $("ksp").value, save: $("save").value, krpc: $("krpc").value, pause: $("pause").checked });
     $("key").value = "";
     $("key").placeholder = "A key is saved";
     say($("llmStatus"), data.message, "ok");
@@ -618,19 +622,21 @@ class App:
             "ksp": saved.ksp or str(self.paths.ksp or ""),
             "save": saved.save or self.paths.save,
             "krpc": saved.krpc,
+            "pause": saved.pause,
             "has_key": bool(self.store.api_key()),
             "key_file": str(self.store.key_path),
         }
 
-    def save_settings(self, model: str, key: str, ksp: str, save: str, krpc: str) -> str:
-        """Remember the model, the KSP folder, the save and the kRPC server; replace the key when one was typed."""
+    def save_settings(self, model: str, key: str, ksp: str, save: str, krpc: str, pause: bool = False) -> str:
+        """Remember the model, the KSP folder, the save, the kRPC server and the flight mode; replace the key when one was typed."""
         current = self.store.load()
         ksp, save, krpc = ksp.strip(), save.strip() or "default", krpc.strip()
         try:
             flighttools.connect_to(krpc)  # what is saved is what a flight can connect to
         except flighttools.FlightError as exc:
             raise ValueError(str(exc)) from exc
-        self.store.save(settings.Settings(model=model.strip() or current.model, ksp=ksp, save=save, krpc=krpc))
+        self.store.save(settings.Settings(model=model.strip() or current.model, ksp=ksp, save=save, krpc=krpc,
+                                          pause=bool(pause)))
         self.paths = Paths(self.paths.ksp_data, self.paths.out, Path(ksp) if ksp else None, save)
         if key.strip():
             self.store.set_api_key(key)
@@ -826,7 +832,7 @@ class App:
 
     # -- launch and fly --------------------------------------------------------------------
 
-    def launch(self, ksp: str | None, save: str | None, installed: bool = False) -> str:
+    def launch(self, ksp: str | None, save: str | None, installed: bool = False, pause: bool = False) -> str:
         """Put the craft on the pad and start flying it; it is installed first unless the page
         says it has written the craft into the game's save itself."""
         client = self._client()
@@ -838,7 +844,7 @@ class App:
                 self.install(ksp, save)
             session = self._session_factory()
             session.launch(name)
-            self._start_flight(session, client, design, built["staging"], name)
+            self._start_flight(session, client, design, built["staging"], name, pause)
         except BaseException:
             if session is not None:
                 session.close()
@@ -847,7 +853,7 @@ class App:
             raise
         return f"Launched {name} from the VAB."
 
-    def fly(self) -> str:
+    def fly(self, pause: bool = False) -> str:
         """Start flying the vessel that is active in the game, if it is the designed craft."""
         client = self._client()
         design, built, name, _ = self._require()
@@ -856,7 +862,7 @@ class App:
         try:
             session = self._session_factory()
             session.expect(name)
-            self._start_flight(session, client, design, built["staging"], name)
+            self._start_flight(session, client, design, built["staging"], name, pause)
         except BaseException:
             if session is not None:
                 session.close()
@@ -866,7 +872,7 @@ class App:
         return f"Flying {name}."
 
     def _start_flight(self, session: flighttools.Session, client: Client, design: agent.DesignSession,
-                      staging: list[dict[str, Any]], name: str) -> None:
+                      staging: list[dict[str, Any]], name: str, pause: bool = False) -> None:
         cancel = threading.Event()
         session.cancel = cancel  # a wait ends as soon as the flight is stopped
         with self._lock:
@@ -874,18 +880,19 @@ class App:
             self._cancel = cancel
             self._flying = threading.Thread(
                 target=self._fly_in_background,
-                args=(job, design, name, staging, client, session, cancel), daemon=True)
+                args=(job, design, name, staging, client, session, cancel, pause), daemon=True)
             self._flying.start()
 
     def _fly_in_background(self, job: _Job, design: agent.DesignSession, name: str, staging: list[dict[str, Any]],
-                           client: Client, session: flighttools.Session, cancel: threading.Event) -> None:
+                           client: Client, session: flighttools.Session, cancel: threading.Event,
+                           pause: bool = False) -> None:
         def note(text: str) -> None:
             with self._lock:
                 job.events.append(text)
 
         try:
             flown = agent.fly(design.mission.id, design.crew, name, staging, client, session,
-                              on_event=note, cancel=cancel)
+                              on_event=note, cancel=cancel, pause=pause)
         except Exception as exc:  # fly() closes the session on every path of its own; this covers the rest
             session.close()
             with self._lock:
@@ -1087,14 +1094,17 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, {"message": self.app.install(body.get("ksp"), body.get("save"))})
             elif path == "/api/launch":
                 installed = body.get("installed") is True
-                self._json(HTTPStatus.OK, {"message": self.app.launch(body.get("ksp"), body.get("save"), installed)})
+                self._json(HTTPStatus.OK, {"message": self.app.launch(
+                    body.get("ksp"), body.get("save"), installed, pause=body.get("pause") is True)})
             elif path == "/api/fly":
-                self._json(HTTPStatus.OK, {"message": self.app.fly()})
+                self._json(HTTPStatus.OK, {"message": self.app.fly(pause=body.get("pause") is True)})
             elif path == "/api/settings":
                 fields = {name: body.get(name, "") for name in ("model", "key", "ksp", "save", "krpc")}
-                if any(not isinstance(value, str) for value in fields.values()):
-                    raise ValueError("the model, key, KSP folder, save and kRPC server must all be text")
-                self._json(HTTPStatus.OK, {"message": self.app.save_settings(**fields)})
+                pause = body.get("pause", False)
+                if any(not isinstance(value, str) for value in fields.values()) or not isinstance(pause, bool):
+                    raise ValueError("the model, key, KSP folder, save and kRPC server must be text, "
+                                     "and pause true or false")
+                self._json(HTTPStatus.OK, {"message": self.app.save_settings(**fields, pause=pause)})
             elif path == "/api/stop":
                 self._json(HTTPStatus.OK, {"stopping": self.app.stop_flight()})
             else:

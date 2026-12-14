@@ -445,8 +445,17 @@ class Session:
             vessel = self._game(lambda: sc.target_vessel, "read the target")
             return None if vessel is None else self._game(lambda: vessel.name, "read the target name")
 
+        warning = ""
+
         def node() -> dict[str, float | None] | None:
-            nodes = self._game(lambda: list(control.nodes), "list the maneuver nodes")
+            nonlocal warning
+            try:
+                nodes = self._game(lambda: list(control.nodes), "list the maneuver nodes")
+            except FlightError:
+                # Maneuver nodes need a tracking station upgrade; the rest of the state is still
+                # what the flight acts on, so say so and carry on.
+                warning = "maneuver nodes are unavailable (the tracking station needs an upgrade)"
+                return None
             if not nodes:
                 return None
             return {
@@ -477,7 +486,7 @@ class Session:
                 "relative_speed": _r(self._game(lambda: ca.relative_speed, "read the closest approach")),
             }
 
-        return {
+        state = {
             "vessel": self._game(lambda: v.name, "read the vessel name"),
             "situation": self._game(lambda: _enum_name(v.situation), "read the situation"),
             "body": self._game(lambda: orbit.body.name, "read the body"),
@@ -513,6 +522,9 @@ class Session:
             "node": self._game(node, "read the maneuver node"),
             "closest_approach": self._game(approach, "read the closest approach"),
         }
+        if warning:
+            state["warning"] = warning
+        return state
 
     def _set_throttle(self, args: Mapping[str, Any]) -> dict[str, Any]:
         value = args["value"]

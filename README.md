@@ -7,9 +7,10 @@ gives it: it looks parts up, chooses every part, checks the delta-v and thrust. 
 the arithmetic, places the parts, writes the `.craft` file and checks it. Then Launch puts the
 craft on the pad and the LLM flies it, one command at a time, over kRPC.
 
-There is no flight script. A flight exists only while this program runs: the game is paused
-while the LLM thinks and runs only when the LLM asks it to. The program does not simulate
-flights either; whether the rocket completes the mission is for you to see in the game.
+There is no flight script. A flight exists only while this program runs. By default the game runs
+in real time while the LLM thinks; tick “Pause the game while the LLM thinks” in the page to stop
+time between commands instead. The program does not simulate flights either; whether the rocket
+completes the mission is for you to see in the game.
 
 ## What you need
 
@@ -61,7 +62,8 @@ In the game, with a save loaded:
 - Keep “Simulate in Background” on in the KSP settings. Without it the game does not move while
   you are in the browser.
 - Leave “Pause the server when the game pauses” off in the kRPC window's advanced settings (it
-  is off by default). This program pauses the game while the LLM thinks, and calls would wait.
+  is off by default). A paused kRPC server does not answer, whether the game is paused by this
+  program or by you.
 - If “Auto-accept new clients” is off, a dialog appears in the game when this program connects;
   click Allow.
 
@@ -203,9 +205,10 @@ equation, a 10% margin), not typed in.
 2. **Flight tools** (`flighttools.py`): `status`, `set_throttle`, `stage`, `set_sas`,
    `set_autopilot`, `set_parts`, `add_maneuver_node`, `remove_maneuver_node`, `wait`,
    `set_time_warp`, `set_target`, `end_flight`. Each is a thin wrapper over one kRPC call.
-3. **Agent** (`agent.py`, `fly`): pauses the game, asks the LLM for the next tool call, runs it,
-   and repeats. The game runs only inside `wait` (and for a moment inside `stage`). A flight
-   sends the LLM the mission, the staging table and the latest turns of the flight.
+3. **Agent** (`agent.py`, `fly`): asks the LLM for the next tool call, runs it, and repeats. In
+   real time the game keeps running between calls; with “Pause the game while the LLM thinks”
+   ticked it runs only inside `wait` (and for a moment inside `stage`). A flight sends the LLM
+   the mission, the staging table and the latest turns of the flight.
 4. When the flight ends, the session makes the vessel safe and closes the connection.
 
 ## What is checked, and what is not

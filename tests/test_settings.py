@@ -27,15 +27,15 @@ def test_a_fresh_folder_has_the_defaults_and_no_key(tmp_path: Path) -> None:
 def test_settings_round_trip_and_the_key_stays_out_of_them(tmp_path: Path) -> None:
     store = settings.Store(tmp_path / "home")
     store.save(settings.Settings(model="deepseek/deepseek-v4.1-flash", ksp="C:\\KSP", save="career",
-                                  krpc="host.docker.internal:50000"))
+                                  krpc="host.docker.internal:50000", pause=True))
     store.set_api_key("  sk-secret\n")
 
     assert store.load() == settings.Settings(model="deepseek/deepseek-v4.1-flash", ksp="C:\\KSP", save="career",
-                                             krpc="host.docker.internal:50000")
+                                             krpc="host.docker.internal:50000", pause=True)
     assert store.api_key() == "sk-secret"
     assert json.loads(store.settings_path.read_text(encoding="utf-8")) == {
         "model": "deepseek/deepseek-v4.1-flash", "ksp": "C:\\KSP", "save": "career",
-        "krpc": "host.docker.internal:50000",
+        "krpc": "host.docker.internal:50000", "pause": True,
     }
     assert "sk-secret" not in store.settings_path.read_text(encoding="utf-8")
     assert sorted(p.name for p in store.home.iterdir()) == ["ppq-key.txt", "settings.json"]  # no leftover .tmp

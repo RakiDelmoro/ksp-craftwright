@@ -285,6 +285,17 @@ def test_a_flight_runs_the_tools_and_ends_with_the_vessel_safe() -> None:
     assert game.conn.closed
 
 
+def test_a_real_time_flight_never_pauses_the_game() -> None:
+    game = FakeGame()
+    client = Scripted(FLIGHT)
+    flown = agent.fly("lko_chute", 1, "Test Craft", STAGING, client, game.session, pause=False)
+
+    assert flown.ended == "orbit reached" and flown.unsecured == []
+    assert game.rec.writes[0] == ("paused", False)
+    assert ("paused", True) not in game.rec.writes
+    assert "real time" in client.systems[0] and "runs only inside" not in client.systems[0]
+
+
 def test_the_flying_llm_is_briefed_with_the_mission_the_staging_and_the_state() -> None:
     game = FakeGame()
     client = Scripted(FLIGHT)

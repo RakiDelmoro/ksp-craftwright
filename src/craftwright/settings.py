@@ -35,6 +35,7 @@ SETTINGS_FILE = "settings.json"
 KEY_FILE = "ppq-key.txt"
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash"
 _FIELDS = ("model", "ksp", "save", "krpc")
+_FLAGS = ("pause",)  # booleans in the same file
 
 
 class SettingsError(ValueError):
@@ -49,6 +50,7 @@ class Settings:
     ksp: str = ""  # the KSP folder; empty until the page is told
     save: str = "default"
     krpc: str = ""  # the kRPC server (address or address:port); empty is kRPC's own default
+    pause: bool = False  # whether the game pauses while the LLM thinks; False is real time
 
 
 def default_home() -> Path:
@@ -97,14 +99,17 @@ class Store:
             return Settings()
         except (OSError, ValueError) as exc:
             raise SettingsError(f"{self.settings_path} could not be read ({exc}); fix it or delete it") from exc
-        if not isinstance(data, dict) or any(not isinstance(data.get(name, ""), str) for name in _FIELDS):
+        if (not isinstance(data, dict) or any(not isinstance(data.get(name, ""), str) for name in _FIELDS)
+                or any(not isinstance(data.get(name, False), bool) for name in _FLAGS)):
             raise SettingsError(
                 f"{self.settings_path} must hold a JSON object with text for {', '.join(_FIELDS)}"
+                f"{' and true/false for ' + ', '.join(_FLAGS) if _FLAGS else ''}"
             )
-        return Settings(**{name: data[name] for name in _FIELDS if name in data})
+        return Settings(**{name: data[name] for name in (*_FIELDS, *_FLAGS) if name in data})
 
     def save(self, settings: Settings) -> None:
-        _write(self.settings_path, json.dumps({name: getattr(settings, name) for name in _FIELDS}, indent=2) + "\n")
+        _write(self.settings_path, json.dumps(
+            {name: getattr(settings, name) for name in (*_FIELDS, *_FLAGS)}, indent=2) + "\n")
 
     def api_key(self) -> str:
         try:

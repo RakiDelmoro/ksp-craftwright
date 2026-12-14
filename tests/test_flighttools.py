@@ -210,6 +210,18 @@ def test_maneuver_nodes(game: FakeGame) -> None:
         game.session.call("add_maneuver_node", {"prograde": 10.0})
 
 
+def test_status_survives_maneuver_nodes_being_unavailable(game: FakeGame) -> None:
+    class Exploding(list):
+        def __iter__(self):  # what kRPC raises before the tracking station is upgraded
+            raise RuntimeError("Maneuver node editing is not available")
+
+    game.conn.space_center.active_vessel.control.nodes = Exploding()
+    state = game.session.call("status", {})
+    assert state["node"] is None
+    assert "maneuver nodes are unavailable" in state["warning"]
+    assert state["altitude"] == 12_345.6  # the rest of the state still comes back
+
+
 def test_set_time_warp(game: FakeGame) -> None:
     assert game.session.call("set_time_warp", {"rails": 3}) == {"rails": 3, "physics": 0}
     assert game.conn.space_center.rails_warp_factor == 3
