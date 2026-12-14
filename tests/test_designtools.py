@@ -216,6 +216,28 @@ def test_a_stack_that_cannot_be_placed_is_reported_not_raised(bench: Bench) -> N
     assert problem(report, "panel cannot sit under shield")
 
 
+def test_a_part_can_be_named_by_its_title(install: Install) -> None:
+    base = install()
+    (base / "GameData" / "Squad" / "Parts" / "extra.cfg").write_text(
+        "PART\n{\n\tname = realTank\n\ttitle = FL-T400 Fuel Tank\n\tmass = 0.5\n\tcost = 100\n"
+        "\trescaleFactor = 1\n\tattachRules = 1,0,1,1,0\n\tbulkheadProfiles = size1\n"
+        "\tnode_stack_top = 0, 1, 0, 0, 1, 0, 1\n\tnode_stack_bottom = 0, -1, 0, 0, -1, 0, 1\n"
+        "\tRESOURCE\n\t{\n\t\tname = LiquidFuel\n\t\tamount = 360\n\t\tmaxAmount = 360\n\t}\n"
+        "\tRESOURCE\n\t{\n\t\tname = Oxidizer\n\t\tamount = 440\n\t\tmaxAmount = 440\n\t}\n}\n",
+        encoding="utf-8")
+    cat = parts.load(base)
+
+    assert designtools.resolve_part(cat, "FL-T400 Fuel Tank").name == "realTank"
+    assert designtools.resolve_part(cat, "FL-T400").name == "realTank"  # the model drops the words after it
+    assert designtools.resolve_part(cat, "warp") is None
+
+
+def test_an_invented_phase_names_the_ones_the_mission_has(bench: Bench) -> None:
+    report = bench.call("analyse", {"design": with_(LANDER, stages=[
+        {**LANDER["stages"][0], "phases": ["launch"]}, {**LANDER["stages"][1], "phases": ["orbit"]}])})
+    assert problem(report, "no phase named 'orbit'; its phases are launch, landing")
+
+
 # ---- The launch pad's height limit -------------------------------------------------------------
 
 

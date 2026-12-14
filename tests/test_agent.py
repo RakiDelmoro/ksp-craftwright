@@ -200,6 +200,16 @@ def test_a_model_that_stops_early_is_nudged_then_given_up_on(catalogue: parts.Ca
     assert not (tmp_path / "out").exists()
 
 
+def test_the_design_chat_is_trimmed_to_the_latest_exchanges(catalogue: parts.Catalogue, tmp_path: Path) -> None:
+    client = Scripted([("mission_phases", {})] * (agent.DESIGN_CONTEXT_TURNS + 2) + plan_for(CHUTE, "Orbiter"))
+    session = agent.run("lko_chute", 1, catalogue, client, tmp_path / "out")
+
+    assert session.finished
+    last = client.requests[-1]
+    assert last[0]["role"] == "user" and "Orbit and return" in last[0]["content"]
+    assert len(last) <= 1 + 2 * agent.DESIGN_CONTEXT_TURNS
+
+
 def test_running_out_of_turns_is_an_error(catalogue: parts.Catalogue, tmp_path: Path) -> None:
     client = Scripted([("mission_phases", {})] * 5)
     with pytest.raises(agent.AgentError, match="did not finish the design in 3 turns"):

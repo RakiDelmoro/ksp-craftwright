@@ -31,6 +31,7 @@ MAX_FLIGHT_TURNS = 200  # flight: LLM turns; a launch to orbit takes a few dozen
 MAX_TOOL_ERRORS = 8  # a tool call the LLM got wrong this many times ends the session
 MAX_NUDGES = 6  # how many prose answers in a row are re-asked before giving up
 FLIGHT_CONTEXT_TURNS = 16  # flight: the latest turns the LLM is shown; the brief is always shown
+DESIGN_CONTEXT_TURNS = 10  # design: the latest tool exchanges shown; the task is always shown
 _NUDGE = ("You did not call a tool. The craft is not finished: call the next tool now (analyse, "
           "build, or finish). Do not answer in prose.")
 
@@ -170,6 +171,7 @@ def run(
     messages: list[dict[str, Any]] = [{"role": "user", "content": task}]
 
     silent = 0  # how many answers in a row held no tool call
+    gave_up = False  # whether the run ended because the model would not call a tool
     for _ in range(max_turns):
         try:
             turn: ToolTurn = client.complete_tools(_SYSTEM, messages, bench.tools, max_tokens=4096,
@@ -183,6 +185,7 @@ def run(
         if not turn.calls:  # the model answered in plain text
             silent += 1
             if session.finished or silent > MAX_NUDGES:
+                gave_up = not session.finished
                 break
             session.nudges += 1
             # The prose is not kept in the conversation: fed back as the model's own turn, it
@@ -214,18 +217,33 @@ def run(
             results.append(result)
         silent = 0
         messages.extend(client.tool_results(turn, results))
+        messages[:] = _trim_design(messages)
         if bench.done:
             break
         if session.tool_errors >= MAX_TOOL_ERRORS:
             raise AgentError(f"the LLM called tools wrongly {session.tool_errors} times; giving up")
     if not session.finished:
-        if silent:
+        if gave_up:
             raise AgentError(
                 f"the LLM stopped calling tools after {session.turns} turns: its last {silent} "
                 f"answer{'' if silent == 1 else 's'} held no tool call; try another model in the "
                 "settings, or a mission the pad can take")
-        raise AgentError(f"the LLM did not finish the design in {session.turns} turns")
+        raise AgentError(
+            f"the LLM did not finish the design in {session.turns} turns: it kept changing it "
+            "without reaching a design that passes")
     return session
+
+
+def _trim_design(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The task, then only the latest tool exchanges.
+
+    A design can run for dozens of turns, and `list_parts` results are large. Left whole, the
+    chat grows until the model loses the thread and repeats calls it has already made.
+    """
+    starts = [i for i, message in enumerate(messages) if message.get("role") == "assistant"]
+    if len(starts) <= DESIGN_CONTEXT_TURNS:
+        return messages
+    return [messages[0], *messages[starts[-DESIGN_CONTEXT_TURNS]:]]
 
 
 def _resume(messages: list[dict[str, Any]], task: str, silent: int) -> list[dict[str, Any]]:

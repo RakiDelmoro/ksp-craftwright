@@ -44,6 +44,7 @@ __all__ = [
     "PAD_MASS_LIMIT",
     "height_estimate",
     "staging_table",
+    "resolve_part",
     "node_size",
     "propellant",
     "wet_mass",
@@ -199,6 +200,24 @@ def _mass_problem(mass: float) -> str | None:
         return None
     return (f"the craft would weigh {mass:.2f} t and the launch pad takes at most {PAD_MASS_LIMIT:g} t; "
             "use fewer or smaller tanks")
+
+
+def resolve_part(catalogue: Catalogue, name: str) -> Part | None:
+    """The part a design names: by its name, or failing that by its title.
+
+    The model reads titles ("FL-T400 Fuel Tank") and often sends the first words ("FL-T400"). A
+    unique title match resolves; an unknown or ambiguous name does not, so a typo is still said.
+    """
+    part = catalogue.get(name)
+    if part is not None:
+        return part
+    folded = name.strip().casefold()
+    if not folded:
+        return None
+    hits = [p for p in catalogue.parts.values()
+            if p.name.casefold() == folded or p.title.casefold() == folded
+            or p.title.casefold().startswith(folded + " ")]
+    return hits[0] if len(hits) == 1 else None
 
 
 def staging_table(craft: craftmod.Craft, catalogue: Catalogue) -> list[dict[str, Any]]:
@@ -623,7 +642,7 @@ class Bench:
         problems: list[str] = []
 
         def part(name: str, what: str) -> Part | None:
-            p = cat.get(name)
+            p = resolve_part(cat, name)
             if p is None:
                 problems.append(f"{what}: no part named {name!r}")
             return p
@@ -641,7 +660,8 @@ class Bench:
                 try:
                     phases.append(self.mission.phase(str(n)))
                 except KeyError:
-                    problems.append(f"{what}: the mission has no phase named {n!r}")
+                    known = ", ".join(p.name for p in self.mission.phases)
+                    problems.append(f"{what}: the mission has no phase named {n!r}; its phases are {known}")
             if engine is None or not tanks or not phases:
                 continue
             if not engine.is_engine or not any(e.engine_type == "LiquidFuel" for e in engine.engines):
@@ -701,7 +721,7 @@ class Bench:
     def _report(self, design: Mapping[str, Any]) -> dict[str, Any]:
         cat = self.catalogue
         problems: list[str] = []
-        cmd = cat.get(str(design.get("command", "")))
+        cmd = resolve_part(cat, str(design.get("command", "")))
         if cmd is None:
             return {"ok": False, "problems": [f"no command part named {design.get('command')!r}"]}
         if cmd.top is None or cmd.bottom is None or node_size(cmd, "top") is None or node_size(cmd, "bottom") is None:
@@ -717,7 +737,7 @@ class Bench:
         payload_parts: list[Part] = [cmd]
         for key in ("top", "inline"):
             for n in design.get(key) or []:
-                p = cat.get(str(n))
+                p = resolve_part(cat, str(n))
                 if p is None:
                     problems.append(f"{key}: no part named {n!r}")
                 else:
@@ -726,7 +746,7 @@ class Bench:
         surface_parts: list[Part] = []
         surface_on: dict[str, list[Part]] = {}  # where a surface part rides: "command" or "stageN"
         for item in design.get("surface") or []:
-            p = cat.get(str(item.get("part", "")))
+            p = resolve_part(cat, str(item.get("part", "")))
             if p is None:
                 problems.append(f"surface: no part named {item.get('part')!r}")
                 continue
@@ -754,7 +774,7 @@ class Bench:
         # Sizes along the stack under the command part (the parts on top of it are checked by
         # the placement itself: a parachute's node may carry no size, and the game accepts it).
         chain: list[Part] = [cmd]
-        chain.extend(p for n in design.get("inline") or [] if (p := cat.get(str(n))) is not None)
+        chain.extend(p for n in design.get("inline") or [] if (p := resolve_part(cat, str(n))) is not None)
         for s in stages:
             chain.extend(s.parts())
             if s.decoupler_below is not None:
@@ -765,7 +785,9 @@ class Bench:
                 continue
             a, b = node_size(upper, "bottom"), node_size(lower, "top")
             if a is not None and b is not None and a != b:
-                problems.append(f"{lower.name} is {DIAMETER[b]} m at its top but {upper.name} above it is {DIAMETER[a]} m at its bottom")
+                problems.append(f"{lower.name} is {DIAMETER[b]} m at its top but {upper.name} above it is "
+                                f"{DIAMETER[a]} m at its bottom; stack parts must have the same diameter: use a "
+                                "part of the other size, or put an adapter between them")
         for n in design.get("top") or []:
             p = cat.get(str(n))
             if p is None:
@@ -853,19 +875,19 @@ class Bench:
     def _placements(self, design: Mapping[str, Any]) -> list[craftmod.Placement]:
         """The design as placements: the command part is the root and everything hangs off it."""
         cat = self.catalogue
-        cmd = cat[str(design["command"])]
+        cmd = resolve_part(cat, str(design["command"]))
         out: list[craftmod.Placement] = [craftmod.Placement(cmd.name, parent=None)]
 
         # The command part is the root. What goes on top of it is listed bottom-most first, so it
         # is built outward from the command part; what goes under it is listed top first.
         parent = cmd.name
         for i, n in enumerate(design.get("top") or []):
-            part = cat[str(n)]
+            part = resolve_part(cat, str(n))
             out.append(craftmod.Placement(part.name, id=f"top{i}", parent=parent, parent_node="top", child_node="bottom"))
             parent = f"top{i}"
         parent = cmd.name
         for i, n in enumerate(design.get("inline") or []):
-            part = cat[str(n)]
+            part = resolve_part(cat, str(n))
             out.append(craftmod.Placement(part.name, id=f"inline{i}", parent=parent, parent_node="bottom", child_node="top"))
             parent = f"inline{i}"
 
@@ -890,7 +912,7 @@ class Bench:
 
         n = 0
         for item in design.get("surface") or []:
-            part = cat[str(item["part"])]
+            part = resolve_part(cat, str(item["part"]))
             on = str(item.get("on", "command"))
             count = int(item.get("count", 1))
             if on == "command":
@@ -898,7 +920,7 @@ class Bench:
             else:
                 if not on.startswith("stage") or not on[5:].isdigit() or int(on[5:]) not in lowest_tank:
                     raise craftmod.CraftError(f"surface part {part.name}: 'on' must be 'command' or 'stageN' (N = 1..{len(stages)})")
-                host = cat[str(design["stages"][int(on[5:]) - 1]["tanks"][-1])]
+                host = resolve_part(cat, str(design["stages"][int(on[5:]) - 1]["tanks"][-1]))
                 bottom, top = host.node("bottom"), host.node("top")
                 default = (bottom.pos[1] + 0.2 * (top.pos[1] - bottom.pos[1])) if bottom and top else 0.0  # type: ignore[union-attr]
                 height = float(item.get("height_m", default))
