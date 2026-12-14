@@ -181,12 +181,12 @@ def test_phases_must_cover_the_mission_once_and_in_order(bench: Bench) -> None:
     assert problem(bench.call("analyse", {"design": unknown}), "no phase named 'barbecue'")
 
 
-def test_a_stage_cannot_get_narrower_going_down(bench: Bench) -> None:
+def test_a_stage_may_get_narrower_going_down(bench: Bench) -> None:
+    # KSP joins any stack node to any other, so the joint needs no adapter and is not a problem.
     inverted = with_(LANDER, stages=[{**LANDER["stages"][1], "phases": ["landing"]},
                                      {**LANDER["stages"][0], "phases": ["launch"]}])
     report = bench.call("analyse", {"design": inverted})
-    assert report["ok"] is False
-    assert problem(report, "cannot get narrower going down")
+    assert not problem(report, "narrower") and not problem(report, "adapter")
 
 
 def test_only_fuel_tanks_go_in_a_stage(bench: Bench) -> None:

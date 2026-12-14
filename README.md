@@ -186,8 +186,8 @@ equation, a 10% margin), not typed in.
 4. **Design tools** (`designtools.py`): `list_parts`, `part_info`, `mission_phases`, `analyse`,
    `build`, `finish`. The LLM chooses every part; the tools work out the mass, delta-v and
    thrust-to-weight, join the parts node to node, number the stages, write the file and check it.
-   A stage is one diameter all the way down; stages widen towards the bottom through adapters
-   the tools insert. A design that would stand taller than the launch pad takes (20 m at its first
+   KSP joins any stack node to any other, whatever their diameters; the tools add an adapter
+   where one exists to make a step look right. A design that would stand taller than the launch pad takes (20 m at its first
    upgrade level, `PAD_HEIGHT_LIMIT` in `designtools.py`) or heavier (18 t, `PAD_MASS_LIMIT`) is
    refused with the height or the mass.
 5. **Craft** (`craft.py`): positions every part from its nodes, numbers the stages, writes the

@@ -96,11 +96,11 @@ How to work:
 5. Call finish with a short summary. It is refused until the craft is built.
 
 Facts about the game's parts that are easy to get wrong:
-- A stage must be one diameter all the way down. Stack nodes come in 0.625, 1.25, 2.5 and 3.75 m.
-  To go from one diameter to the next you need an adapter part, and the harness inserts the
-  right one for you when a lower stage is wider. A stage can never get narrower going down.
-- Tanks in a stage must all have the same diameter as the engine's top node. Only fuel tanks go
-  in a stage's 'tanks'; everything else goes in 'inline', 'top' or 'surface'.
+- KSP joins any stack node to any other, whatever their diameters: a stage does not have to be one
+  diameter, and a 0.625 m part can sit under a 1.25 m one. The harness adds an adapter where one
+  exists to make the step look right.
+- Only fuel tanks go in a stage's 'tanks' (they hold liquid fuel and oxidiser); everything else goes
+  in 'inline', 'top' or 'surface'.
 - Every mission phase belongs to exactly one stage, and the phases must run in mission order
   from the bottom stage up.
 - A stage that lands on its engine needs an engine that throttles and gimbals.

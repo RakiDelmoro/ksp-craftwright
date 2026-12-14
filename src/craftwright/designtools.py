@@ -129,14 +129,14 @@ def is_tank(part: Part) -> bool:
     )
 
 
-def decoupler(cat: Catalogue, size: int) -> Part | None:
-    """The lightest stack decoupler of this diameter that separates at its top node."""
+def decoupler(cat: Catalogue, size: int | None) -> Part | None:
+    """The lightest stack decoupler that separates at its top node, of ``size`` when it is known."""
     for p in sorted(cat.parts.values(), key=lambda p: (p.mass, p.name)):
         if not p.is_decoupler or p.is_separator or not p.allow_stack or p.decoupler is None:
             continue
         if p.decoupler.explosive_node != "top" or p.top is None or p.bottom is None:
             continue
-        if node_size(p, "top") == size and node_size(p, "bottom") == size:
+        if size is None or (node_size(p, "top") == size and node_size(p, "bottom") == size):
             return p
     return None
 
@@ -697,22 +697,17 @@ class Bench:
                 continue
             low = node_size(a.engine, "bottom")
             high = node_size(b.tanks[0], "top")
-            if low is None or high is None:
-                problems.append(f"stage{a.index} or stage{b.index} has nodes of unknown diameter")
-                continue
-            if low > high:
-                problems.append(f"stage{a.index} is {DIAMETER[low]} m at its engine but stage{b.index} below it is "
-                                f"{DIAMETER[high]} m; a stage cannot get narrower going down, put the wider one lower")
-                continue
-            for s in range(low, high):
-                ad = adapter(cat, s)
-                if ad is None:
-                    problems.append(f"no adapter joins {DIAMETER[s]} m to {DIAMETER[s + 1]} m")
-                    break
-                a.adapters.append(ad)
-            d = decoupler(cat, high)
+            # KSP joins any stack node to any other, whatever their diameters. An adapter is only
+            # cosmetic: add one where it exists, and never refuse the joint for the want of one.
+            if low is not None and high is not None and low < high:
+                for size in range(low, high):
+                    ad = adapter(cat, size)
+                    if ad is None:
+                        break
+                    a.adapters.append(ad)
+            d = decoupler(cat, high) or (decoupler(cat, low) if low is not None else None) or decoupler(cat, None)
             if d is None:
-                problems.append(f"no stack decoupler of {DIAMETER[high]} m")
+                problems.append(f"no stack decoupler can join stage{a.index} to stage{b.index}")
                 continue
             a.decoupler_below = d
             b.decoupler_above = d
@@ -782,14 +777,8 @@ class Bench:
         for upper, lower in zip(chain, chain[1:]):
             if upper.bottom is None or lower.top is None:
                 problems.append(f"{lower.name} cannot sit under {upper.name}: one of them has no node on that side")
-                continue
-            a, b = node_size(upper, "bottom"), node_size(lower, "top")
-            if a is not None and b is not None and a != b:
-                problems.append(f"{lower.name} is {DIAMETER[b]} m at its top but {upper.name} above it is "
-                                f"{DIAMETER[a]} m at its bottom; stack parts must have the same diameter: use a "
-                                "part of the other size, or put an adapter between them")
         for n in design.get("top") or []:
-            p = cat.get(str(n))
+            p = resolve_part(cat, str(n))
             if p is None:
                 continue
             if p.bottom is None:
