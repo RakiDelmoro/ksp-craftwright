@@ -181,7 +181,8 @@ equation, a 10% margin), not typed in.
 3. **Agent** (`agent.py`): the loop. It sends the mission and the tools to the LLM, runs each
    tool call, sends the result back, and repeats until the LLM calls `finish`. Each design turn
    must call a tool (`tool_choice: required`), so a plain-text answer cannot stall the loop; a
-   prose answer is not fed back as the model's own turn and is re-asked up to six times in a row.
+   prose answer is not fed back as the model's own turn, and after two in a row the chat is cut
+   back to the task, the last tool call and its result.
 4. **Design tools** (`designtools.py`): `list_parts`, `part_info`, `mission_phases`, `analyse`,
    `build`, `finish`. The LLM chooses every part; the tools work out the mass, delta-v and
    thrust-to-weight, join the parts node to node, number the stages, write the file and check it.

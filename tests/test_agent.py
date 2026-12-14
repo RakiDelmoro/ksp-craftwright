@@ -64,13 +64,25 @@ def test_a_run_designs_and_writes_the_craft(catalogue: parts.Catalogue, tmp_path
 
 
 def test_prose_answers_are_re_asked_without_being_kept(catalogue: parts.Catalogue, tmp_path: Path) -> None:
-    client = Scripted(plan_for(CHUTE, "Orbiter"), silent_turns=agent.MAX_NUDGES)
+    client = Scripted(plan_for(CHUTE, "Orbiter"), silent_turns=1)
     session = agent.run("lko_chute", 1, catalogue, client, tmp_path / "out")
 
-    assert session.finished and session.nudges == agent.MAX_NUDGES
+    assert session.finished and session.nudges == 1
     # A prose answer is not fed back as the model's own turn; the nudge replaces it.
     assert "I will answer in prose." not in json.dumps(client.requests)
-    assert sum("did not call a tool" in str(m.get("content")) for m in client.requests[-1]) == agent.MAX_NUDGES
+    assert client.requests[1][-1] == {"role": "user", "content": agent._NUDGE}
+
+
+def test_a_prose_loop_is_broken_by_dropping_the_chat(catalogue: parts.Catalogue, tmp_path: Path) -> None:
+    client = Scripted(plan_for(CHUTE, "Orbiter"), silent_at={2, 3})
+    session = agent.run("lko_chute", 1, catalogue, client, tmp_path / "out")
+
+    assert session.finished
+    # Turn 4 is sent the task, the last tool call and its result, and one order — nothing else.
+    fourth = client.requests[3]
+    assert [m["role"] for m in fourth] == ["user", "assistant", "tool", "user"]
+    assert "earlier chat has been dropped" in fourth[-1]["content"]
+    assert "Thinking in prose." not in json.dumps(client.requests)
 
 
 def test_the_llm_is_given_the_mission_the_tools_and_every_result(catalogue: parts.Catalogue, tmp_path: Path) -> None:
@@ -174,7 +186,7 @@ def test_a_model_that_stops_early_is_nudged_then_given_up_on(catalogue: parts.Ca
 
     assert len(client.requests) == turns
     assert client.requests[2][-1] == {"role": "user", "content": agent._NUDGE}
-    assert client.requests[-1][-1] == {"role": "user", "content": agent._NUDGE}
+    assert "earlier chat has been dropped" in client.requests[-1][-1]["content"]
     assert not (tmp_path / "out").exists()
 
 

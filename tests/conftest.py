@@ -40,11 +40,12 @@ class Scripted(Client):
     """
 
     def __init__(self, plan: Iterable[tuple[str, dict[str, Any]]] = (), *, text: str = "I am done.",
-                 silent_turns: int = 0) -> None:
+                 silent_turns: int = 0, silent_at: Iterable[int] = ()) -> None:
         super().__init__(STUB)
         self.plan: list[tuple[str, dict[str, Any]]] = list(plan)
         self.text = text
         self.silent_turns = silent_turns  # plain-text answers to give before replaying the plan
+        self.silent_at = set(silent_at)  # turn numbers that answer in prose regardless
         self.requests: list[list[dict[str, Any]]] = []  # the messages sent on each turn
         self.systems: list[str] = []
         self.tool_lists: list[list[dict[str, Any]]] = []  # the tools offered on each turn
@@ -61,6 +62,9 @@ class Scripted(Client):
             self.silent_turns -= 1
             message = {"role": "assistant", "content": "I will answer in prose."}
             return ToolTurn("I will answer in prose.", (), message)
+        if len(self.requests) in self.silent_at:
+            message = {"role": "assistant", "content": "Thinking in prose."}
+            return ToolTurn("Thinking in prose.", (), message)
         if not self.plan:
             return ToolTurn(self.text, (), {"role": "assistant", "content": self.text})
         name, arguments = self.plan.pop(0)

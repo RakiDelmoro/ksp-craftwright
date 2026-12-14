@@ -166,7 +166,8 @@ def run(
     bench = designtools.Bench(catalogue, m, crew, out, fixed_name=name.strip(), seed=seed)
     session = DesignSession(m, crew, bench)
     say = on_event or (lambda _text: None)
-    messages: list[dict[str, Any]] = [{"role": "user", "content": _task(m, crew)}]
+    task = _task(m, crew)
+    messages: list[dict[str, Any]] = [{"role": "user", "content": task}]
 
     silent = 0  # how many answers in a row held no tool call
     for _ in range(max_turns):
@@ -184,8 +185,13 @@ def run(
                 break
             session.nudges += 1
             # The prose is not kept in the conversation: fed back as the model's own turn, it
-            # carries on writing prose instead of picking a tool. The nudge says what to do.
-            messages.append({"role": "user", "content": _NUDGE})
+            # carries on writing prose instead of picking a tool. After a second prose answer the
+            # earlier chat is dropped as well, so a model that has lost the thread starts again
+            # from the task, its last tool call and that call's result.
+            if silent >= 2:
+                messages[:] = _resume(messages, task, silent)
+            else:
+                messages.append({"role": "user", "content": _NUDGE})
             continue
         messages.append(turn.message)
         results: list[Any] = []
@@ -210,9 +216,32 @@ def run(
         if silent:
             raise AgentError(
                 f"the LLM stopped calling tools after {session.turns} turns: its last {silent} "
-                f"answer{'' if silent == 1 else 's'} held no tool call")
+                f"answer{'' if silent == 1 else 's'} held no tool call; try another model in the "
+                "settings, or a mission the pad can take")
         raise AgentError(f"the LLM did not finish the design in {session.turns} turns")
     return session
+
+
+def _resume(messages: list[dict[str, Any]], task: str, silent: int) -> list[dict[str, Any]]:
+    """The conversation cut back to the task, the last tool call and its results, plus one order.
+
+    A model that has answered in prose twice in a row is not going to be argued out of it by a
+    short nudge, and the long chat is what it has lost the thread of. This keeps the design it
+    last sent (the call's arguments) and what the tools said about it, and nothing else.
+    """
+    kept: list[dict[str, Any]] = [{"role": "user", "content": task}]
+    for i in range(len(messages) - 1, -1, -1):
+        message = messages[i]
+        if message.get("role") == "assistant" and message.get("tool_calls"):
+            kept.append(message)
+            kept.extend(m for m in messages[i + 1:] if m.get("role") == "tool")
+            break
+    kept.append({"role": "user", "content": (
+        f"You have answered {silent} times in a row without calling a tool, so the earlier chat has "
+        "been dropped. The craft is not finished. Call the next tool now: part_info to check a part's "
+        "sizes, analyse to test the design, build when it passes, finish when it is built. Do not "
+        "answer in prose.")})
+    return kept
 
 
 def _describe(tool: str, result: Any) -> str:
