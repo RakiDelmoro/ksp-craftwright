@@ -63,6 +63,16 @@ def test_a_run_designs_and_writes_the_craft(catalogue: parts.Catalogue, tmp_path
     assert "built Orbiter: 12 parts" in session.report()
 
 
+def test_a_tool_call_with_broken_arguments_is_answered_and_the_run_goes_on(
+        catalogue: parts.Catalogue, tmp_path: Path) -> None:
+    client = Scripted([("analyse", '{"design":'), *plan_for(CHUTE, "Orbiter")[1:]])
+    session = agent.run("lko_chute", 1, catalogue, client, tmp_path / "out")
+
+    assert session.finished and session.tool_errors == 1
+    result = client.requests[1][-1]
+    assert result["role"] == "tool" and "not valid JSON" in result["content"]
+
+
 def test_prose_answers_are_re_asked_without_being_kept(catalogue: parts.Catalogue, tmp_path: Path) -> None:
     client = Scripted(plan_for(CHUTE, "Orbiter"), silent_turns=1)
     session = agent.run("lko_chute", 1, catalogue, client, tmp_path / "out")

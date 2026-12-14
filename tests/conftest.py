@@ -68,12 +68,20 @@ class Scripted(Client):
         if not self.plan:
             return ToolTurn(self.text, (), {"role": "assistant", "content": self.text})
         name, arguments = self.plan.pop(0)
-        call = ToolCall(f"call_{len(self.requests)}", name, arguments)
+        call_id = f"call_{len(self.requests)}"
+        if isinstance(arguments, str):  # a tool call whose arguments were not valid JSON
+            call = ToolCall(call_id, name, {},
+                            problem=f"the arguments for tool {name!r} are not valid JSON; "
+                                    "send one complete JSON object this time")
+            raw = arguments
+        else:
+            call = ToolCall(call_id, name, arguments)
+            raw = json.dumps(arguments)
         message = {
             "role": "assistant",
             "content": None,
             "tool_calls": [{"id": call.id, "type": "function",
-                            "function": {"name": name, "arguments": json.dumps(arguments)}}],
+                            "function": {"name": call.name, "arguments": raw}}],
         }
         return ToolTurn("", (call,), message)
 

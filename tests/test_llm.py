@@ -351,24 +351,20 @@ def test_tool_arguments_that_are_not_json() -> None:
     opener = FakeOpener(
         message({"role": "assistant", "content": None, "tool_calls": [call("call_1", "add_part", '{"part": "lv-909"')]})
     )
-    with pytest.raises(LlmError) as caught:
-        Client(PPQ, opener=opener).complete_tools(SYSTEM, MESSAGES, TOOLS)
+    turn = Client(PPQ, opener=opener).complete_tools(SYSTEM, MESSAGES, TOOLS)
 
-    text = str(caught.value)
-    assert "add_part" in text
-    assert '{"part": "lv-909"' in text
+    assert turn.calls[0].arguments == {}
+    assert "add_part" in turn.calls[0].problem and '{"part": "lv-909"' in turn.calls[0].problem
 
 
 def test_tool_arguments_that_are_not_an_object() -> None:
     opener = FakeOpener(
         message({"role": "assistant", "content": None, "tool_calls": [call("call_1", "add_part", '["lv-909"]')]})
     )
-    with pytest.raises(LlmError) as caught:
-        Client(PPQ, opener=opener).complete_tools(SYSTEM, MESSAGES, TOOLS)
+    turn = Client(PPQ, opener=opener).complete_tools(SYSTEM, MESSAGES, TOOLS)
 
-    text = str(caught.value)
-    assert "add_part" in text
-    assert '["lv-909"]' in text
+    assert turn.calls[0].arguments == {}
+    assert "add_part" in turn.calls[0].problem and '["lv-909"]' in turn.calls[0].problem
 
 
 def test_a_role_it_does_not_own_is_rejected_without_a_request() -> None:
@@ -420,6 +416,14 @@ def test_fallback_drops_temperature() -> None:
     assert first["temperature"] == 0.2
     assert "temperature" not in second
     assert second["max_tokens"] == first["max_tokens"]
+
+
+def test_a_tool_call_with_broken_arguments_is_reported_not_fatal() -> None:
+    opener = FakeOpener(message({"role": "assistant", "content": None,
+                                 "tool_calls": [call("c1", "part_info", '{"part":"HeatShield0')]}))
+    turn = Client(PPQ, opener=opener).complete_tools(SYSTEM, MESSAGES, TOOLS)
+    assert turn.calls[0].name == "part_info" and turn.calls[0].arguments == {}
+    assert "not valid JSON" in turn.calls[0].problem and "HeatShield0" in turn.calls[0].problem
 
 
 def test_require_tool_call_sends_required() -> None:

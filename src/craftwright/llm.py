@@ -203,6 +203,7 @@ class ToolCall:
     id: str  # the provider's id for this call; "" if the provider gave none
     name: str
     arguments: dict[str, Any]  # the parsed JSON object the model sent
+    problem: str = ""  # why the arguments cannot be used, when they are not a JSON object
 
 
 @dataclass(frozen=True, slots=True)
@@ -480,28 +481,27 @@ def _quote_raw(value: Any) -> str:
         return _snippet(repr(value))
 
 
-def _tool_arguments(raw: Any, name: str, url: str) -> dict[str, Any]:
-    """The parsed JSON object a tool call carries; anything else is an :class:`LlmError`."""
+def _tool_arguments(raw: Any, name: str, url: str) -> tuple[dict[str, Any], str]:
+    """The parsed JSON object a tool call carries, or ``{}`` and why it cannot be used.
+
+    The model sometimes cuts a JSON argument short (a dropped connection, a token limit). That is
+    the model's mistake to fix on the next turn, not a reason to end the run: the caller sends the
+    problem back as the tool's answer.
+    """
     if isinstance(raw, Mapping):
-        return _plain(dict(raw))
+        return _plain(dict(raw)), ""
     if not isinstance(raw, str):
-        raise LlmError(
-            f"the arguments for tool {name!r} from {url} are not a JSON object; "
-            f"the model sent: {_quote_raw(raw)}"
-        )
+        return {}, (f"the arguments for tool {name!r} are not a JSON object; "
+                    f"the model sent: {_quote_raw(raw)}")
     try:
         value = json.loads(raw)
     except ValueError as exc:
-        raise LlmError(
-            f"the arguments for tool {name!r} from {url} are not valid JSON ({exc}); "
-            f"the model sent: {_quote_raw(raw)}"
-        ) from exc
+        return {}, (f"the arguments for tool {name!r} are not valid JSON ({exc}); send one complete "
+                    f"JSON object this time. The model sent: {_quote_raw(raw)}")
     if not isinstance(value, dict):
-        raise LlmError(
-            f"the arguments for tool {name!r} from {url} are not a JSON object; "
-            f"the model sent: {_quote_raw(raw)}"
-        )
-    return value
+        return {}, (f"the arguments for tool {name!r} are not a JSON object; "
+                    f"the model sent: {_quote_raw(raw)}")
+    return value, ""
 
 
 def _call_id(value: Any) -> str:
@@ -550,13 +550,8 @@ def _tool_turn(data: Mapping[str, Any], url: str) -> ToolTurn:
                 f"the response from {url} has a tool call without a function name; "
                 f"server said: {_snippet(json.dumps(data))}"
             )
-        calls.append(
-            ToolCall(
-                id=_call_id(entry.get("id")),
-                name=name,
-                arguments=_tool_arguments(function.get("arguments", ""), name, url),
-            )
-        )
+        arguments, problem = _tool_arguments(function.get("arguments", ""), name, url)
+        calls.append(ToolCall(id=_call_id(entry.get("id")), name=name, arguments=arguments, problem=problem))
     return ToolTurn(text=text, calls=tuple(calls), message=wire)
 
 

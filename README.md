@@ -245,9 +245,9 @@ pip install -e '.[dev]'
 pytest
 ```
 
-The Windows executable is built by `.github/workflows/build.yml` on a `v*` tag. To check the
-build recipe on Linux: `pip install krpc==0.8.0 pyinstaller==6.22.3`, then
-`pyinstaller craftwright.spec`.
+The Windows executable is built by `.github/workflows/build.yml` on a `v*` tag. Pushing the same
+tag again rebuilds it and replaces the executable on that release. To check the build recipe on
+Linux: `pip install krpc==0.8.0 pyinstaller==6.22.3`, then `pyinstaller craftwright.spec`.
 
 The tests run against a synthetic install written as real part configs, a scripted LLM and a fake
 game (`tests/conftest.py`), so they need neither a game folder nor a network.

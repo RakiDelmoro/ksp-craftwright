@@ -172,7 +172,8 @@ def run(
     silent = 0  # how many answers in a row held no tool call
     for _ in range(max_turns):
         try:
-            turn: ToolTurn = client.complete_tools(_SYSTEM, messages, bench.tools, max_tokens=4096, temperature=0.2,
+            turn: ToolTurn = client.complete_tools(_SYSTEM, messages, bench.tools, max_tokens=4096,
+                                                   temperature=0.0 if silent else 0.2,
                                                    require_tool_call=True)
         except LlmError as exc:
             raise AgentError(f"the LLM did not answer: {exc}") from exc
@@ -196,14 +197,19 @@ def run(
         messages.append(turn.message)
         results: list[Any] = []
         for call in turn.calls:
-            try:
-                result = bench.call(call.name, call.arguments)
-            except designtools.DesignToolError as exc:
+            if call.problem:  # the model cut its JSON short: tell it, and let it try again
                 session.tool_errors += 1
-                result = {"error": str(exc)}
-                say(f"{call.name}: {exc}")
+                result = {"error": call.problem}
+                say(f"{call.name}: {call.problem}")
             else:
-                say(_describe(call.name, result))
+                try:
+                    result = bench.call(call.name, call.arguments)
+                except designtools.DesignToolError as exc:
+                    session.tool_errors += 1
+                    result = {"error": str(exc)}
+                    say(f"{call.name}: {exc}")
+                else:
+                    say(_describe(call.name, result))
             session.transcript.append({"tool": call.name, "arguments": call.arguments, "result": result})
             results.append(result)
         silent = 0
@@ -453,17 +459,22 @@ def fly(
                 if cancel is not None and cancel.is_set():
                     stopped = True
                     break
-                try:
-                    answer = session.call(call.name, call.arguments)
-                except flighttools.VesselLost as exc:
-                    lost = str(exc)
-                    break
-                except flighttools.FlightError as exc:
+                if call.problem:  # the model cut its JSON short: tell it, and let it try again
                     result.tool_errors += 1
-                    answer = {"error": str(exc)}
-                    say(f"{call.name}: {exc}")
+                    answer = {"error": call.problem}
+                    say(f"{call.name}: {call.problem}")
                 else:
-                    say(_describe_flight(call.name, answer))
+                    try:
+                        answer = session.call(call.name, call.arguments)
+                    except flighttools.VesselLost as exc:
+                        lost = str(exc)
+                        break
+                    except flighttools.FlightError as exc:
+                        result.tool_errors += 1
+                        answer = {"error": str(exc)}
+                        say(f"{call.name}: {exc}")
+                    else:
+                        say(_describe_flight(call.name, answer))
                 result.transcript.append({"tool": call.name, "arguments": call.arguments, "result": answer})
                 results.append(answer)
             if lost or stopped:
